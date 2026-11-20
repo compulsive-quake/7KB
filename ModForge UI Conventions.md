@@ -14,12 +14,16 @@ Shared conventions for the ModForge desktop app UI.
 ## UI performance
 
 - Avoid high-frequency `git_diff_summary(..., include_diff=true)` calls from visible React components. On 2026-07-14, brief UI lockups during typing were traced to repeated git diff work in Source Control and Codex live edit summaries. Keep Source Control refreshes serialized and slow (currently every 5 minutes), and use `includeDiff=false` for periodic/background Codex diff snapshots unless exact patch text is needed for a one-shot action.
+- The mod-tab Commit button shows the current `git status` file count in its orange badge. Refresh it with `git_diff_summary(..., includeDiff=false)` on active-mod changes, `deploy-status:<modId>` source-watch events, agent state changes, and commit-dialog closure; retain only a five-minute fallback poll so the badge does not reintroduce renderer stalls.
 - Renderer stall profiling lives behind Settings -> Performance -> "Enable renderer performance monitor" (added 2026-07-15). It persists `performance_monitor_enabled`, `performance_monitor_threshold_ms`, and `performance_monitor_console_logging`, mounts `PerformanceMonitor`, and records long tasks, event-loop drift, frame gaps, prompt input event delay, and prompt input-to-next-frame latency. Samples stay in renderer memory; optional console warnings use the `[modforge:perf]` prefix.
+- Keep live agent transcript work lower priority than prompt input. `StreamView` batches short bursts of `claude:event:*` blocks, applies the batch inside `startTransition`, and memoizes unchanged turn groups; preserve this scheduling when changing the stream renderer so long conversations cannot starve controlled-textarea keystrokes.
 
 ## Deploy queue marker
 
 - Codex deploy requests use a root-level `.modforge-deploy` trigger file in the mod folder. ModForge consumes and deletes this marker immediately after the non-recursive per-mod watcher sees it, so the file often will not remain visible in Explorer; judge success by the deploy queue/badge/modal, not by marker persistence.
 - The `.modforge-deploy` watcher is the agent deploy-request channel and should stay enabled for open mods even when recursive workspace/source file watching is disabled.
+- Each mod tab has a **Mod settings** dialog for repository/path/icon/version metadata and a persisted `mods.deployable` switch (default `1`). Non-deployable projects stay available to agents and editors but are excluded from drift watching, pending badges, and the shared deploy queue. Keep the central Zustand `enqueueDeploy` guard and the Rust `deploy.rs` guard when adding new deploy entry points.
+- Keep the lightweight `.modforge-deploy` marker watcher active for non-deployable mods: `auto_deploy.rs` must consume/delete their marker without emitting a queue event, preventing a stale marker from firing if the mod is later re-enabled.
 
 ## Codex launch compatibility
 
@@ -39,6 +43,13 @@ Shared conventions for the ModForge desktop app UI.
 - KB `Commit & Push` must pull before committing to avoid non-fast-forward push rejections: use `git pull --rebase --autostash`, then `git add -A`, `git commit -m "more knowledge"`, then `git push`. Settings expose a KB auto-pull timer (`kb_auto_pull_enabled`, `kb_auto_pull_interval_minutes`, `kb_auto_pull_pause_unfocused`) that runs the same pull command periodically. If a KB pull/commit hits conflicts, the KB reader should offer to queue a repair prompt to the currently selected mod agent, asking it to resolve conflicts in the configured KB checkout and then commit/push the KB.
 - The right dock cluster (Run panel, Terminal panel, Action Log panel, and right activity rail) is only visible in the main Mods workspace. Hide it in top-right full-window sections such as Knowledge Base, Settings, Game, and Mod Manager.
 
+## Local Git only mode
+
+- First-run setup must offer `git_mode = "local"` as a complete path that requires neither the GitHub CLI nor a GitHub account. New databases persist `setup_completed = false`; the database migration marks legacy installs complete so upgrades do not show onboarding.
+- First-run setup checks `git_install_status` before Continue is enabled. Explain Git as local named save points/commits with a tiny restore demonstration. If Git is missing on Windows, `git_install` runs the exact `Git.Git` winget package silently with agreements accepted; after installation, rediscover standard system/per-user Git paths and prepend the discovered `cmd` folder to ModForge's process PATH so users do not need to restart. Keep the same status/install control in Settings > Git for upgraded installations that skip onboarding.
+- Local mode keeps normal local Git init/diff/commit features, but gates every remote entry point: GitHub repo discovery/creation/cloning, push/pull, periodic remote checks, and KB sync/auto-pull. Gate both renderer controls and backend commands; do not rely on hidden buttons alone.
+- Initialize `kb_repo_path` as a local Git repository (`kb_init_local`) and seed a README/initial commit when needed. In local mode the KB dirty action is `Commit`, using `git add -A` plus a local commit only; it must never pull or push. Switching modes remains available on the Settings Git tab.
+
 ## Right activity bar panels
 
 - The right activity rail (`RightActivityBar.tsx`) has two groups separated by a `flex-1` spacer (WebStorm tool-window stripe layout): a top group of right-docked side panels — Run (`useRuns`), Action Log (`useActionLog`), and Game Log (`useGameLog`) — and a bottom group of full-width bottom-docked tool windows — Terminal (`useTerminal`). Each panel has its own Zustand store with `panelOpen`/`setPanelOpen`/`togglePanel`.
@@ -47,6 +58,12 @@ Shared conventions for the ModForge desktop app UI.
 - Layout (`App.tsx`): everything left of the rail is a vertical `flex flex-col` stack — the section content row (with the right-docked Run/Action Log panels) on top, and `<TerminalPanel />` docked along the bottom. `<RightActivityBar />` stays full-height as a sibling on the far right. Opening the Terminal pushes the content above it up rather than stealing horizontal space.
 - Right-docked panels: `shrink-0 flex ... border-l border-zinc-800` aside, 1px left drag handle resizing leftward (`window.innerWidth - clientX - 48`), width persisted to `localStorage` under `modman.<panel>PanelWidth`. Bottom-docked Terminal: `shrink-0 flex flex-col ... border-t border-zinc-800`, 1px top drag handle resizing upward (`window.innerHeight - clientY - 24`), height persisted under `modman.terminalPanelHeight`.
 - The Terminal embeds a plain interactive PowerShell (xterm) cwd'd to the active mod's root. The backend (`shell_term.rs`, `ShellRegistry`) keeps one persistent shell per mod id, keyed by `mod_id`: `shell_open` is reattach-aware (returns existing scrollback, spawns fresh only when none), and events stream over `shell:data:{modId}` / `shell:exit:{modId}`. This mirrors `pty.rs` (agent PTY) but launches `pwsh`/`powershell -NoLogo` instead of Claude/Codex. The panel follows the active mod tab via `modIdFromTab(activeTab)` (falling back to `mods[0]`), same as the Run panel's `defaultModId`.
+
+## Git porcelain status parsing
+
+- Never `trim()` the stdout of `git status --porcelain=v1` before parsing: the two-char XY status field can begin with a space (` M` = unstaged modify), so a full trim corrupts the first line and the fixed-offset `line[3..]` slice in `parse_status_line` then eats the first character of the path (symptom: a phantom "GENTS.md" with +0 -0 alongside the real "AGENTS.md" row). Use `trim_end()` only, or parse raw output. Fixed in both `git_status.rs` (`compute_diff_summary`) and `kb.rs` (`trim_output`) in July 2026.
+- Always pass `--untracked-files=all` alongside `--porcelain=v1`: without it git collapses an untracked directory into a single `?? dir/` entry, whose trailing slash renders as a blank filename in the Changes list and can't be line-counted.
+- `SourceControlView.tsx` has an "Add to .gitignore" context-menu item on Changes rows (backdrop-div menu pattern, same as `ExplorerView`). Backend command `git_add_to_gitignore` appends the repo-relative path (backslashes → `/`) to the mod root `.gitignore`, append-only VS Code style — it does not `git rm --cached` already-tracked files.
 
 ## Git commit author identity
 

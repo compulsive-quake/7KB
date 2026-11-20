@@ -109,3 +109,5 @@ whichever variant a small selector points at (defaulting to the held item's kind
 
 See also: [Betaflight Rates Math](Betaflight%20Rates%20Math.md),
 [Items](Items.md).
+
+> **Newtonsoft list-duplication gotcha:** with the default `ObjectCreationHandling.Auto`, deserializing into a class whose `List<T>` field has an initializer (`List<string> Exclude = new List<string>{"TFP_*"}`) **appends** the JSON items to the default ones. If you then save, every load/save cycle grows the list. Set `ObjectCreationHandling = ObjectCreationHandling.Replace` in your `JsonSerializerSettings`. (AutoUpgrayedd `JsonFile`, 2026-11-18.)

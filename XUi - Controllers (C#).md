@@ -518,3 +518,37 @@ XUiC_InteractionPrompt.SetText(ui, "Press ( " + binding + " ) to interact with l
 - `player.playerInput.Activate` is a `PlayerAction` from **InControl** — the
   csproj needs a reference to `Managed\InControl.dll` or you get
   CS0012 "type 'PlayerAction' is defined in an assembly that is not referenced".
+
+## DIY scrollbar for a mod list window (no vanilla scrollview)
+
+XUi has no reusable scrollbar control for mod grids, but one is easy to fake
+(PrefabPlacer `src/XUiC_PrefabBrowser.cs`, 2026-08):
+
+- **Wheel**: `XUiController.OnScroll += (sender, delta) => ...` on every element
+  that should react — and the view MUST opt into scroll events: `style="press,
+  hover, scroll"` (the `scroll` style is just `on_scroll="true"`) or the
+  attribute directly. A `press, hover` panel gets a collider but NGUI never
+  routes wheel events to it; the handler silently never fires. `delta > 0` =
+  scroll down (matches RetroZed's in-game-verified mapping).
+- **Track + thumb**: two plain `<sprite>`s; give the track `on_press="true"`
+  (valid on sprites, used 29x in vanilla windows.xml) so it gets a collider and
+  press events. Move/resize the thumb at runtime via the settable
+  `XUiView.Position` / `XUiView.Size` (`Vector2i`, XUi y is negative-down).
+- **Click-to-jump**: in the track's `OnPress`, NGUI gives you the hit point:
+  `UICamera.lastWorldPosition` (NGUI.dll — add the `Managed\NGUI.dll` reference)
+  vs `((XUiV_Sprite)view).Sprite.worldCorners` (0=BL 1=TL 2=TR 3=BR) →
+  `frac = (topY - hitY) / (topY - bottomY)` → row offset.
+- **Hold-and-drag the thumb**: give the thumb/track sprite `on_drag="true"` →
+  `XUiController.OnDrag += (sender, EDragType, Vector2 delta)` with
+  `DragStart` / `Dragging` / `DragEnd` (DragEnd fires on mouse release; NGUI
+  keeps routing drag events to the pressed collider even when the pointer
+  leaves it). Ignore the pixel delta (UI-scale dependent) — on DragStart
+  capture `UICamera.currentCamera` + track `worldCorners`, then per Dragging
+  event map `cam.ScreenToWorldPoint(Input.mousePosition).y` to a track frac
+  and offset rows from the grab row: full-track frac × TotalRows = rows, which
+  makes the thumb follow the pointer 1:1. A collider on the thumb swallows
+  wheel + track clicks under it, so also give the thumb `on_scroll="true"`
+  and forward its OnScroll to the shared wheel handler.
+- Vanilla favorite-star sprite for toggles: `sprite="server_favorite"` with
+  `style="icon30px, press"` — the same button vanilla's shape selector uses
+  for its favorites filter.

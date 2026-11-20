@@ -112,6 +112,20 @@ stops the handle. Design consequences (Supra 2026-07):
   Inactive ranges cost nothing (vol < .01 stops the handle); ~2 loops play
   at any instant. Same 8-range stack in every gear — each gear sweeps the
   full ladder, which fits the arcade rev model.
+- **One fadeRange serves BOTH sides of a loop's window** — with uneven
+  neighbour gaps (AC ladders cluster near redline: the Mazda ND packs
+  5531/5854/6904/7105 next to a 4239→5531 jump), pinning the window to the
+  centre (`fadeMin = fadeMax = 0`, range = nearest gap) makes the loop die
+  almost instantly on its WIDE side → audible volume hole. Don't fix that by
+  thinning the ladder (users see the skipped recordings; AssettoCar
+  2026-07-22): keep every rung native and instead widen the full-volume
+  window by **half of each side's excess over the nearest gap**
+  (`fadeMin = −(down − r)/2`, `fadeMax = (up − r)/2`, `r = min(down, up)`).
+  Each falloff ramp then straddles its gap midpoint and still reaches
+  silence before the neighbour's f0; even gaps collapse back to
+  `fadeMin = fadeMax = 0`. Worst-case summed-volume ripple stays ~±2 dB.
+  Floor `r` (e.g. 0.005) against duplicate-f0 rungs or the fade math
+  divides by zero.
 - Blow-off valve on throttle lift: decel one-shots fire when rpm decays to
   `rpmDownShiftPoint`, so overlay the BOV whoosh on the decel clips' heads —
   NOT on `sound_shut_off` (that plays when the engine turns off / on exit).
@@ -133,6 +147,25 @@ there is no `VehiclePartEngine`):
   per-frame from the sound-range floats.
 - The turbo sound is a **hardcoded global** node name `vehicle_turbo` —
   overriding it affects every vehicle; there's no per-vehicle slot.
+- **Out of fuel = engine stall = TOTAL silence, and custom drive models mask
+  it** (AssettoCar + Supra, 2026-07-23). When the tank empties, the fuel part
+  fires `FuelEmpty` → `VPEngine.stopEngine(outOfFuel)` → `isRunning = false`,
+  all loop handles stop, and re-entering only replays the empty splutter
+  (`startEngine` skips `sound_start` at 0 fuel; the first sim tick stalls it
+  again). Vanilla gates motor torque on `EntityVehicle.IsEngineRunning`
+  (5% crawl when off), so players notice and refuel. A custom gearbox that
+  overrides `SetWheelsForces` and applies its own torque drives at FULL power
+  with the engine off — the only symptom is silent vehicles, no log errors,
+  tach still working (it reads the mod's own rpm sim). Diagnosis trap: it
+  looks exactly like a sound-pipeline regression. Fix: when
+  `EntityVehicle.IsEngineRunning` (public field) is false, replace the
+  gearbox torque with vanilla's dead-engine crawl — `input * 50f` per wheel
+  `motorTorqueScale` (see PhysicsFixedUpdate) — so an empty car limps like
+  an empty 4x4 instead of racing on silently; drop the custom tach's rpm
+  target to 0 too so the stall is visible. Note these
+  fast cars also drain fuel quickly: drain scales with velocity magnitude at
+  `fuelKmPerL .15`, so 70 m/s supercars empty a tank in a fraction of the
+  vanilla time.
 - 7DTD has no gearshift sound slot; accel one-shots fire on gear change, so
   bake a shift click into the head of accel2/3 WAVs if you want audible
   shifts (`Supra/tools/make_vehicle_sounds.py` overlays `gear_up` at 70%).

@@ -163,6 +163,14 @@ Chunk data (#1) and the **render** gates (#2 entities, #3a POI imposters,
 render correctly — those are culled/swapped by distance to the **local player**,
 and each needs its own drone-aware nudge. When the on-screen evidence and your
 model disagree, reach for the renderer probe (#4) before writing another fix.
+One more failure mode with identical on-screen symptoms but a different cause:
+if flying far away shows ONLY distance mesh and blocks never load in (fly-through
+buildings), check the log for `EntityFactory CreateEntity: unknown type` spam +
+`ChunkManager mesh regeneration thread blocked … VML max queued exceeded`. That
+is a stale saved vehicle with a dead entity class in a drone-loaded chunk
+freezing all chunk meshing — see the stale-vehicle section in [[Vehicles]],
+not another render-gate problem.
+
 Related: [[Entities]], [[Camera View Switching (First-Third Person)]],
 [[Map Fog & Reveal]] (also `ChunkObserver`-driven), [[Escape Menu Pause & World-Save Stall]],
 [[Secondary Camera Feeds (RenderTexture + IMGUI)]] (rendering the feed itself + pilot PiP).

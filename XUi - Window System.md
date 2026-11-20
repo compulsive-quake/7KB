@@ -6,6 +6,15 @@ Part of the [7DTD Modding Knowledgebase](README.md). Covers the XML side of 7DTD
 
 ## How Windows Are Registered
 
+> **3.0 path change: use `Config/XUi_InGame/` (or `Config/XUi_Menu/`), NOT
+> `Config/XUi/`.** Vanilla 3.0 splits the UI configs into
+> `Data/Config/XUi_Common|XUi_InGame|XUi_Menu`, and mod patches must target the
+> matching folder name. Files under `Config/XUi/` are silently ignored — no
+> parse error, no "did not apply" warning, the window just never exists
+> (Pocket Monsters party HUD, 2026-08). Working 3.0 mods (Elevator, Uncover,
+> zPhone) all patch `Config/XUi_InGame/`. The examples below say `XUi/` because
+> they predate 3.0 — substitute `XUi_InGame/`.
+
 Windows are added in two places:
 
 **1. `Config/XUi/windows.xml`** — defines the window element tree (layout, visuals, controllers)
@@ -36,6 +45,36 @@ Windows are added in two places:
 ```
 
 > The `window_group` name is what you pass to `windowManager.Open("myWindowGroup")`.
+
+### Always-on HUD windows — mount in the `toolbelt` group
+
+For a passive HUD element (status cards, meters) that should be visible during
+normal play and hidden in menus, don't make a new window group — append your
+window to the vanilla `toolbelt` group, which holds the always-open HUD
+(`HUDLeftStatBars`, `HUDRightStatBars`, compass cluster). Verified 3.0
+(Pocket Monsters party HUD, 2026-08):
+
+```xml
+<!-- Config/XUi_InGame/xui.xml (NOT Config/XUi/ — see the 3.0 path note above).
+     3.0's in-game xui.xml also has NO <ruleset> wrapper; window_groups are
+     direct children of <xui> -->
+<append xpath="/xui/window_group[@name='toolbelt']">
+    <window name="windowMyHud"/>
+</append>
+```
+
+- The window's controller `Update(float _dt)` runs every frame while the group
+  is open (i.e. all of normal gameplay) — throttle scans yourself.
+- `anchor="Right"` = right-center of screen (vanilla anchors in use: `Top`,
+  `Bottom`, `Center`, `TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`,
+  `Right`). Children then position with negative x to extend left of the edge.
+- Give slots `visible="false"` in XML and toggle `ViewComponent.IsVisible`
+  from the controller — an all-hidden window renders nothing.
+- Held-item-gated hint card (PrefabPlacer `src/XUiC_PlacerHints.cs`, 2026-08):
+  show while `player.inventory.holdingItem?.GetItemName() == "myItem"` and
+  `!windowManager.IsModalWindowOpen()`; wrap everything in one `<rect
+  name="content">` and toggle that single rect. NGUI inline colors
+  (`[FFD080]key[-]`) work in label text set from code.
 
 ---
 
@@ -859,7 +898,17 @@ No XUi XML registration needed — no `windows.xml`, no `xui.xml`, no window gro
 
 > **`GetBindingValue` in `XUiController` is not virtual.** You must use `new` (method hiding), not `override`. The game resolves it via the concrete type. Using `override` causes a compile error.
 
-> **Controller class naming**: The `controller="Foo"` attribute in XML maps to the C# class `Foo` exactly — no prefix is added for mod assemblies. Your class must be named `Foo`, not `XUiC_Foo`.
+> **Controller class naming:** for a controller in a **mod DLL, write the assembly name too**,
+> for example `controller="Foo, MyMod"` (with a namespace: `controller="My.Ns.Foo, MyMod"`).
+> `XUiFromXml.parseController` → `ReflectionHelpers.GetTypeWithPrefix("XUiC_", name)` first
+> tries `Type.GetType("XUiC_" + name)`, then `Type.GetType(name)`. A bare `Type.GetType` only
+> searches Assembly-CSharp and mscorlib, so a bare `controller="Foo"` for a mod class fails. The
+> log shows `WRN Type:Foo was missing when we looked it up via Type.GetType()` and then
+> `ERR [XUi] Controller 'Foo' not found, using base XUiController`. The window still opens,
+> but with no logic: every `{binding}` stays at its default, every `visible="{x}"` element
+> shows, and buttons do nothing (AutoUpgrayedd Mod Manager, 2026-11-18). 7Window uses
+> `controller="WindowListController, 7Window"`. Vanilla names resolve with the `XUiC_`
+> prefix added, so `controller="Foo"` becomes `XUiC_Foo` in Assembly-CSharp.
 
 > **Filled sprites for progress bars**: Use `type="filled"` on a `<sprite>` element to create a progress bar. The `fill` attribute (0.0–1.0) controls how much is visible. In C#, access via `XUiV_Sprite.Fill`. Combine with a grey backing sprite at lower depth for the empty portion:
 > ```xml
@@ -938,3 +987,50 @@ radial.SetCommonData(UIUtils.ButtonIcon.RightStick, OnRadialCommand);
   UI glyphs work. 128×128 white-on-transparent reads well on the wheel. Vanilla sprites work
   too via atlas `"UIAtlas"` (e.g. `ui_game_symbol_drone`).
 - New atlas PNGs are baked at load — adding one needs a restart (atlas rebuild), not just xui reload.
+
+## Paginating a fixed set of authored rows over a longer list
+
+XUi windows are static XML — you author N physical rows/buttons and can't grow
+them at runtime. To show a list longer than N, keep the N rows and page a
+scroll offset over the data instead of trying to add rows:
+
+- Decouple the physical row count (`VisibleRows`, a literal like 8) from the
+  data cap (`MaxFloors`). Size the per-row arrays and the `GetChildById("row"+i)`
+  wiring loop by `VisibleRows`.
+- Funnel every row→item mapping through ONE method and add the offset there:
+  `ItemForRow(row) = topIndex - (row + scrollOffset)`, returning -1 when it
+  falls off either end (that -1 already drives per-row `IsVisible`). Every
+  handler (edit, delete, jump, per-seam fields) that already calls it inherits
+  paging for free — this is the single leverage point, so the rest of the
+  controller is untouched.
+- Add two arrow buttons; each handler clamps `scrollOffset` to
+  `[0, max(0, count - VisibleRows)]` and repopulates. Show the buttons only
+  when `count > VisibleRows`, and hide each at its end. Re-clamp in Populate
+  (a delete can shrink the list past the current offset) and reset to 0 in
+  `OnOpen`. If rows hold typed-but-uncommitted text, read it back BEFORE
+  changing the offset (the page turn rewrites the fields).
+- Reveal freshly-added items by setting the offset to show them (0 for a new
+  top item, `MaxScroll` for a new bottom one).
+- Watch fixed-position widgets that ride the list: e.g. an "add below" button
+  positioned in code must clamp to `min(count, VisibleRows)` rows, not `count`,
+  or it flies off the window. Place the pager itself clear of any column that
+  toggles on (a per-row speed field, etc.).
+
+This is the same pattern the elevator call/door dropdowns (`opt0..7` +
+`btnOptUp/Down`) already used; the settings + in-car floor windows now page the
+same way (`ElevatorSettingsController` / `ElevatorVehicleFloorController`,
+`VisibleRows = 8`, cap `ElevatorManager.MaxFloors = 24`). The world panel is
+procedural, so it just draws all N (one column ≤12, two columns + no names
+past 12).
+
+## Nested `<panel>` inside a row draws BEHIND sibling sprites (use `<rect>`)
+
+A `<panel>` element creates its own NGUI UIPanel, which sorts independently of
+sibling widget depths. Contents of a nested panel placed next to an opaque row
+background sprite can render entirely behind it — the elements exist, no
+warning is logged, they're just invisible (PrefabPlacer 2026-08: search icon +
+textfield inside a `<panel disableautobackground="true">` copied from a 2.x mod
+vanished; the star button and label that were direct rect children rendered
+fine). Vanilla 3.0 parents search controls in a plain `<rect>` with explicit
+depths (icon depth 4, textfield depth 5) — mirror that. Reserve `<panel>` for
+top-level window sections that need their own background/clipping.

@@ -184,6 +184,20 @@ plate straddles z=0** rather than starting at it — authoring it `0..0.04`
 stands the panel ~2 cm proud of the wall it should sit flush against.
 Elevator's `ElevatorPanelModel` bakes these in as `PanelW/PanelCX/BackZ/FaceZ`.
 
+**Both prefabs' geometry sits at local z~0** (see the table). Once you
+re-author a model in code at that same origin, every code-built block on that
+model should reuse ONE `ModelOffset` ladder in roughly `[-0.5, 0.5]` on Z —
+base `-0.5` (recessed to the aimed block's back face), `0` (centred), `+0.5`
+(front face). Do NOT shift a block's ladder by whole blocks to "match" a
+vanilla prefab's offsets: the vanilla numbers compensated for where *that*
+prefab's geometry sat, and your re-authored geometry no longer sits there.
+Elevator hit this — the call button was given a `-1.5 / -2 / -2.4` Z ladder
+(vanilla-outside-panel offsets shifted a block back), which floated the pad a
+block-plus off the aimed block; the fix was to reuse the panel's `-0.5 / 0`
+ladder (X term dropped to 0 since the pad is centred on X, not offset like the
+panel's half-block-wide plate). If a code-built pad lands far from its
+placement wireframe, the ModelOffset ladder is the first thing to check.
+
 If you must probe a *vanilla* model's footprint at runtime instead (legacy
 re-dressing path only), union the `sharedMesh.bounds` of the **LODGroup's LOD0
 renderers** mapped through `anchor.worldToLocalMatrix *

@@ -98,6 +98,17 @@ Part of the [7DTD Modding Knowledgebase](README.md). Covers folder layout, ModIn
 
 > **Silent-deploy gotcha:** `deploy.ps1` runs `build.ps1` first and aborts the whole deploy (robocopy never runs) if the build fails. A compile error therefore leaves the **old DLL** in the Mods folder, and modman's `status` stays `yellow` with `deployedId` unchanged. Symptom: "I deployed and restarted but my code change does nothing." Always confirm the build actually succeeded — check that the root `Airstrike.dll` timestamp is fresh, or grep the DLL bytes for a new symbol name.
 
+> **Whitelist-deploy gotcha:** a deploy script that copies config files
+> **by name** (`Copy-Item ...\Config\items.xml`, `...\Config\Localization.csv`, …)
+> silently drops every config added afterwards. The new XML never reaches
+> `Mods/<Mod>/Config/`, nothing is logged, and modman's `status` still shows
+> `green` — its counters track source edits, not what the script copied. Symptom:
+> "I added recipes.xml / progression.xml, redeployed, and the game acts like the
+> file doesn't exist." Always verify against the deployed folder listing, and
+> prefer copying the whole directory: `Copy-Item -Path "$ScriptDir\Config\*"
+> -Destination "$ModDest\Config" -Recurse -Force`. (Hit on FPV 2026-07-28, where
+> `recipes.xml` and `progression.xml` had never once deployed.)
+
 > **Running-game DLL lock:** If 7DTD is running with a mod DLL loaded,
 > `robocopy` can fail replacing `<GameDir>\Mods\<Mod>\<Mod>.dll` with
 > `ERROR 1224 (0x000004C8) ... user-mapped section open`. Source build may
@@ -135,7 +146,7 @@ The game loads mods in this sequence:
 2. **Load DLLs** — loads each mod's assembly
 3. **Call `InitMod()`** — invokes `IModApi.InitMod()` for each mod
 4. **Load Config XMLs** — parses and merges all `Config/*.xml` patches (blocks, items, etc.)
-5. **Load Localization** — reads `Config/Localization.txt` from each mod
+5. **Load Localization** — reads `Config/Localization.csv` (3.0+; `.txt` pre-3.0) from each mod
 6. **Initialize world** — loads or creates the game world
 
 **Key insight:** Since `InitMod()` runs *before* Config XMLs and Localization are loaded, mods can **dynamically generate** config files during initialization. This enables items, blocks, or localization entries that depend on runtime conditions (e.g., user-provided content files) rather than being hardcoded at build time.
@@ -150,7 +161,7 @@ All XML files in `Config/` are XPath patch files — they modify vanilla game XM
 
 ## Localization
 
-Translation strings live in `Config/Localization.txt`. See [[Localization]].
+Translation strings live in `Config/Localization.csv` (3.0+). See [[Localization]].
 
 ---
 

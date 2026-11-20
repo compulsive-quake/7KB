@@ -196,6 +196,8 @@ To adjust hand scale, modify the prefab's root `localScale` in Unity and rebuild
 
 > **Custom weapon prefabs MUST have a child Transform named `Attachments`** when they extend (or otherwise resolve to) an `ItemActionZoom`-using vanilla weapon (rifles, ARs, SMGs, pump shotguns — basically anything that can take mods). The first time the player draws the item, `ItemActionZoom.OnModificationsChanged` walks `_data.invData.model.FindChild("Attachments")` to parent any equipped mod GameObjects under, and if the lookup is null it logs `ERR Transform 'Attachments' not found in weapon prefab for <Name>(Clone).` followed by a `NullReferenceException at ItemActionZoom.OnModificationsChanged` that nukes the toolbelt XUi update (`ERR [XUi] Error while updating window group 'toolbelt'`). **This fires even when zero mods are equipped** — the parent transform must just exist. Fix: in your Unity bundle setup, add an empty GameObject named exactly `Attachments` as a direct child of the prefab root before SaveAsPrefabAsset. No mesh, no components — just the transform. Quake Weapons' `SetupQuakeWeapons.cs` does this; copy that pattern. Same likely applies to other vanilla weapon-script lookups (`Muzzle`, etc.) but `Attachments` is the one that fires immediately on draw.
 
+> **Equipping the item hijacks the player's POV (camera snaps to a weird close-up of the held model) → the prefab contains a live `Camera` component.** Sketchfab/DCC FBX exports ship the authoring scene's camera (and lights) as nodes; Unity imports them as real `Camera`/`Light` components, and the instant the held model is instantiated the extra enabled Camera starts rendering over the player's view. Strip them in the prefab build step before `SaveAsPrefabAsset` — destroy `FlareLayer`/`AudioListener` first, then `Camera`, then `Light` (component dependency order); keep the transforms in case imported animation curves reference the nodes. (Pocket Monsters pokeball, July 2026.)
+>
 > **Invisible in BOTH views → placement/pivot.** (1) The FBX geometry is offset from its own pivot, and that offset is *multiplied* by any visible-size normalization scale baked into the prefab (a 0.5m model auto-scaled ~3.7x turns a small modeling offset into a meters-large displacement) — re-center the mesh so its renderer-bounds center sits on the wrapper origin during the build. (2) It needs per-item offset tuning; if the mod ships a runtime hand-offset/HoldType tuner, confirm its `Register()` is actually **called** from `InitMod` (a defined-but-never-invoked registration leaves it stuck at the invisible default with no way to adjust). Verify the laser/muzzle child via `invData.model` to prove the mesh instantiated even when nothing is visible.
 
 > **Making a gun-based item *feel* like a continuous beam (no custom ItemAction needed).** A fast hitscan-every-50ms weapon (high `RoundsPerMinute`) built on a vanilla full-auto gun reads as "chattering machine gun," not a steady beam — even with a beam VFX and continuous sound — because of inherited gun *feel*. You don't need a custom continuous-fire action class (7DTD has no native continuous-ranged weapon to model on, so that's a big C# build); zero out the discrete tells in `items.xml` instead. Model on vanilla **`gunToolDiggerAdmin`**: `KickDegreesVertical/HorizontalMin/Max = 0` (no camera recoil — the biggest tell at 1200 RPM, ~20 kicks/sec), `SpreadDegreesVertical/Horizontal = 0` + `IncrementalSpreadMultiplier = 0.001` (pinpoint, no bloom — also keeps the hitscan aligned with a beam VFX that's drawn from camera-center). Then blank `Particles_muzzle_fire value=""` (drop the gun muzzle smoke/flash; the beam is the visual) and enlarge `MagazineSize` + shorten `Reload_time` so the stream isn't broken by frequent mag swaps. All restart-bucket config; combined with a camera-center beam VFX and a held-trigger (`bPressed`) sound loop (see 7KB/Player Feedback Sounds.md), it sells "continuous beam" without touching mechanics code. The model's own fire *animation* (HoldType) may still play per shot, but with camera kick at 0 it's barely perceptible. (Quake-Weapons lightning gun, June 2026.)
@@ -367,6 +369,20 @@ Items often contain nested action and effect data that should not be flattened t
 Common action fields include `Action0`/`Action1` class, `Auto_fire`, `Magazine_size`, `Magazine_items`, `Reload_time`, `Range`, `DamageEntity`, `DamageBlock`, `AttacksPerMinute`, `StaminaUsage`, `Projectile`, and `CrosshairOnAim`.
 
 Common effect nodes include `effect_group`, `passive_effect`, `triggered_effect`, and `requirement`. Preserve unknown attributes and child nodes because many item behaviors are implemented by specialized action classes or version-specific effect fields.
+
+### Custom C# ItemAction classes (name resolution)
+
+`<property name="Class" value="MyNs.Foo, MyAssembly"/>` resolves through
+`ReflectionHelpers.GetTypeWithPrefix("ItemAction", ...)`. That inserts the
+prefix after the last `.` before the `,`, so this value loads
+**`MyNs.ItemActionFoo, MyAssembly`**. Name the C# class `ItemActionFoo`, and
+write `Foo` (no prefix) in XML. It still goes through `Type.GetType`, so the mod
+needs the `AppDomain.AssemblyResolve` hook for its own assembly name (see
+[XUi - Controllers (C#)](XUi%20-%20Controllers%20(C%23).md)).
+`ExecuteAction` runs on the holder's machine. For remote players on the server
+`holdingEntity` is not an `EntityPlayerLocal`, so guard with `as
+EntityPlayerLocal` and send a NetPackage when the server must act (Uncover's
+`ItemActionUncoverMapKit`).
 
 ### Custom Consumable Actions
 

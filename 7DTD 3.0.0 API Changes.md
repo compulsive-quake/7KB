@@ -1,6 +1,9 @@
 # 7DTD 3.0.0 API Changes (Mod Migration)
 
 Breaking C# API changes observed when migrating mods from 7DTD 2.x to **3.0.0**.
+For later breaking changes (3.2→3.4.0, e.g. the `Inventory`→`Hand` held-item refactor)
+see [7DTD 3.4.0 API Changes](7DTD%203.4.0%20API%20Changes.md).
+
 A mod DLL compiled against 2.x loads under 3.0.0 but throws `MethodAccessException` /
 `Method not found` at runtime for any removed overload. **Recompile against the 3.0.0
 `Assembly-CSharp.dll` to surface these as compile errors**, then fix per below.
@@ -152,6 +155,42 @@ form (still visible in older mods like SentryLight) no longer overrides anything
 copying signatures from an un-migrated sibling mod produces methods that silently
 never get called. Reflect on the current assembly instead.
 
+## Block pickup: `TakeItemWithTimer` is static now (no `_cIdx`)
+
+The 2.x instance call `TakeItemWithTimer(_cIdx, _blockPos, _blockValue, _player)` (still
+present in un-migrated mods like 7nes/SentryLight) is gone. 3.0 form is **static**:
+
+```csharp
+Block.TakeItemWithTimer(Vector3i _blockPos, BlockValue _blockValue, EntityPlayerLocal _player,
+    float _takeDelay, Func<Vector3i, EntityPlayerLocal, bool> _canTakeCallback = null)
+```
+
+It owns the whole pickup flow: denies if `damage > 0` (`ttRepairBeforePickup`), shows the
+timer bar (`XUiC_Timer.OpenTimer`), re-validates on completion (block still same type, no
+tile entity in use), gives `block.ToItemValue()` to the player (drops if inventory full),
+then `SetBlockRPC(pos, Air)` — which also clears multiblock children, so it's safe for
+`MultiBlockDim` blocks as long as you pass the **master** pos/value.
+
+Full custom-block "pickup inside your land claim" recipe (vanilla `TEFeaturePickup`
+gate; default `TakeDelay` is 2 s; tap-vs-hold radial dispatch is in
+[Native Radial Menu (XUiC_Radial)](<Native Radial Menu (XUiC_Radial).md>)):
+
+```csharp
+// in GetBlockActivationCommands — command #2 makes hold-E open the radial wheel
+bool canPickUp = _world.IsMyLandProtectedBlock(_blockPos,
+    _world.GetGameManager().GetPersistentLocalPlayer());
+new BlockActivationCommand("my_pickup", "hand", canPickUp)   // label: blockcommand_my_pickup
+
+// in OnBlockActivated(string, ...) — after forwarding ischild → master
+if (_commandName == "my_pickup") {
+    _player.AimingGun = false;
+    TakeItemWithTimer(_blockPos, _blockValue, _player, 2f);
+    return true;
+}
+```
+
+Reference: `Pocket-Monsters/src/BlockPocketMonsterHealStation.cs` (2026-08).
+
 ## Block lifecycle signatures (3.0, reflection-verified)
 
 `OnBlockAdded` gained a trailing `PlatformUserIdentifierAbs`; the other two are
@@ -171,6 +210,130 @@ Gotchas when overriding `OnBlockRemoved` to clean up per-block mod data:
 - Check `_blockValue.ischild` and only act on the master of a multiblock.
 - Chunk unload is `OnBlockUnloaded`, not `OnBlockRemoved` — unload must NOT drop
   persistent data.
+
+## `BlockPlacement.OnPlaceBlock` gained `EnumPlacement` + `PropTransform` params
+
+Custom placement classes (e.g. subclasses of `BlockPlacementTowardsPlacer`) fail with
+CS0115. Current signature (reflection-verified, MineCarts mod 2026-07):
+
+```csharp
+Result OnPlaceBlock(EnumPlacement _placement, EnumRotationMode _mode, int _localRot,
+    WorldBase _world, BlockValue _bv, PropTransform _propTransform,
+    HitInfoDetails _hitInfo, Vector3 _entityPos)
+```
+
+Both enums are nested in `BlockPlacement` (`BlockPlacement.EnumPlacement`,
+`BlockPlacement.EnumRotationMode`). Add the two new params and pass them through to base.
+
+## `Entity.Init` gained asset params
+
+```csharp
+// 2.x
+void Init(int _entityClass)
+// 3.0.0
+void Init(int _entityClass, EntityInstanceAssets _assets, EModelInstanceAssets _eModelAssets)
+```
+
+Add the params and forward them to `base.Init`.
+
+## Entity activation commands reworked (index-based → command-object-based)
+
+2.x virtuals `GetActivationCommands(Vector3i, EntityAlive)` and
+`bool OnEntityActivated(int _index, Vector3i _tePos, EntityAlive _entityFocusing)` are gone.
+The 3.0.0 surface on `Entity` (reflection-verified, MineCarts mod 2026-07):
+
+```csharp
+// virtual — override these:
+void InitLocalActivationCommands(Action<EntityActivationCommand> _addCallback)  // register commands once (call base to keep vanilla ones)
+bool AllowActivationCommand(ReadOnlySpan<char> _commandName, EntityPlayerLocal _playerFocusing)  // per-command visibility gate
+void OnEntityActivated(EntityActivationCommand _command, EntityPlayerLocal _playerFocusing)      // returns void now; dispatch on _command.commandId
+void ReorderActivationCommands(List<EntityActivationCommand> _commands)
+string GetActivationText()
+
+// non-virtual plumbing (do NOT try to override):
+EntityActivationCommand[] GetActivationCommands()
+bool UpdateActivationCommands(EntityPlayerLocal _playerFocusing)
+```
+
+`EntityActivationCommand` fields: `string commandId, icon, eventName, commandText;
+Color iconColor; bool enabled; float activateTime`. Ctor is
+`(string _commandId, string _icon, string _eventName = null, string _customCommandText = null)`
+— it sets `enabled = true`, `activateTime = -1` (instant) and localizes
+`commandText` from `entitycommand_<id>`. Migration pattern: register each
+command with an id in `InitLocalActivationCommands`, move the old "which commands does
+this player see" branching into `AllowActivationCommand`, and switch on
+`_command.commandId` in `OnEntityActivated`. The focusing entity is now typed
+`EntityPlayerLocal` (was `EntityAlive`) and there's no `Vector3i _tePos`.
+
+### `AllowActivationCommand` can't be overridden from a net48 mod project
+
+Its first parameter is `ReadOnlySpan<char>`, and the game's `Managed/` ships no
+`System.Memory.dll` (only `netstandard.dll`), so a net48-targeting csproj can't
+express the override signature without dependency gymnastics. Practical
+workaround (MineCarts 2026-07): register only the commands you want in
+`InitLocalActivationCommands` (don't call base) and accept the base class's
+gating — for vehicles, `EntityVehicle.AllowActivationCommand` handles the
+standard ids (`drive` needs a free seat + unlocked, `storage` needs `bag != null`,
+`take` needs `LocalPlayerIsOwner()` + no driver).
+
+### Custom-spawned vehicles must `SetOwner` or "take" is permanently disabled
+
+`EntityVehicle.AllowActivationCommand("take")` requires `LocalPlayerIsOwner()`.
+Vanilla vehicle placement sets the owner; a mod that spawns a vehicle entity
+itself (EntityFactory.CreateEntity → SpawnEntityInWorld) must also call
+`ent.SetOwner(PlatformManager.InternalLocalUserIdentifier)` (`using Platform;`)
+before/at spawn, or the pickup radial entry stays greyed out forever.
+
+## Vehicle storage: tile-entity path removed → `Entity.bag` + `XUiC_BagStorageWindowGroup`
+
+The entity-keyed `world.GetTileEntity(int _entityId)` overload is **gone** (only
+`GetTileEntity(Vector3i)` / `(BlockValueRef)` remain), and with it the 2.x pattern of
+opening an entity's auto-allocated `TileEntityLootContainer` in the "looting" window
+(`XUiC_LootWindowGroup.SetTileEntityChest` is also gone — replaced by
+`openContainer`/`OpenLooting(string, ITileEntityLootable)`). Entity cargo now lives in
+`Entity.bag`, auto-created from `GetLootList()` (`Entity.InitializeBagFromLootList`),
+and vehicle storage UI goes through `LockManager.Instance.LockRequestLocal(this,
+new EntityLockContext("storage", bag), 0)` → `XUiC_BagStorageWindowGroup.Open(...)`
+(MP-safe: the lock stops two players opening the same bag). Simplest migration for a
+vehicle subclass: **delegate `storage`/`take` to `base.OnEntityActivated(_command,
+_playerFocusing)`** instead of reimplementing — base take also resolves the refund item
+via the `vehicleName + "Placeable"` item-name convention and enforces
+empty-bag-before-pickup. Also renamed: `GUIWindowManager.CloseAllOpenWindows()` →
+`CloseAllOpenModalWindows()`.
+
+## `BlockChangeInfo` keyed on `BlockValueRef`; `bForceDensityChange` → `bForceDensity`
+
+The `pos`/`clrIdx` fields are gone — position goes in `blockValueRef`. For density-only
+edits use the dedicated ctor instead of an object initializer:
+
+```csharp
+// 2.x
+new BlockChangeInfo { pos = p, bChangeDensity = true, bForceDensityChange = true, density = MarchingCubes.DensityAir }
+// 3.0.0
+new BlockChangeInfo(new BlockValueRef(p), MarchingCubes.DensityAir, _bForceDensityChange: true)
+```
+
+`World.GetDensity` likewise dropped `clrIdx`: `GetDensity(Vector3i)` / `(BlockValueRef)` / `(x,y,z)`.
+
+## `Entity.Init` internals — where the model now comes from
+
+`Init` runs `InitCommon()` (virtual) → `InitEModel(_eModelAssets)` (non-virtual, creates
+`emodel` and the mesh) → `PhysicsInit()` (non-virtual). `RootTransform` / `ModelTransform`
+are serialized fields wired in the entity wrapper prefab (e.g. `Prefab=NPC`), so they
+already exist **before** `base.Init` — a subclass that synthesizes a missing `Physics`
+child + Rigidbody (custom-mesh vehicles) can still do it at the top of its `Init`
+override, before calling base. `PhysicsInit` only assigns `PhysicsTransform` when it's
+null on entry, so a pre-set value survives.
+
+## `EntityAlive.LateUpdate()` now exists (public, non-virtual)
+
+A mod entity declaring its own Unity `LateUpdate()` message now hides the base one
+(CS0108) — and Unity only calls the most-derived declaration, so the base's late-update
+work silently stops running. Declare it `new` and chain:
+
+```csharp
+new void LateUpdate() { base.LateUpdate(); /* mod work */ }
+```
 
 ## `GameManager.ShowTooltip` is static now
 
@@ -204,3 +367,8 @@ fires in the main menu.
 3. DLL change → full deploy + game **restart** (not xui reload) to take effect.
 4. Quick way to discover a new signature without a decompiler — reflect on the shipped DLL:
    `[Reflection.Assembly]::LoadFrom("...\Assembly-CSharp.dll").GetType("World").GetMethods() | ? Name -eq 'GetTileEntity'`
+5. When you need the method *body* (e.g. how vanilla now gates/dispatches something),
+   `ilspycmd` is installed as a dotnet global tool:
+   `ilspycmd "<Managed>\Assembly-CSharp.dll" -t EntityVehicle -o <outdir>` — the shipped
+   assembly is publicized (`[PublicizedFrom]`), so decompiled protected/private members
+   are directly callable/overridable from mod code.

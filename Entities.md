@@ -39,6 +39,7 @@ Entities extend existing vanilla entity types. All definitions are XPath patches
 | `SizeExtentsOverride` | Collision box size `"x,y,z"` |
 | `SizeExtentsOverrideScale` | Scale multiplier applied on top of extents (1.0 = default) |
 | `MaxHealth` | Hit points |
+| `CanClimbLadders` | Enables `bInElevator` tracking AND ladder edges in A* paths — see [[Entity Ladder Climbing (IsElevator)]] |
 
 Use `extends` to inherit all AI, animations, and properties from a vanilla entity — then only override what you change.
 
@@ -190,6 +191,99 @@ worked example):
   skip `distance <= 0` hits in movement sweeps (see *Unity Sweep Casts &
   Resting Contact*). Implementation: `IsProxyCollider` in
   `FPV/src/FPVDroneManager.cs`.
+
+**Moving a C#-driven entity (follow/approach AI without EAI tasks):**
+
+Verified against 3.0 Assembly-CSharp while wiring Pocket Monsters' follow-the-
+player behavior (`Pocket-Monsters/src/EntityPocketMonster.cs`):
+
+- `moveHelper`, `navigator`, `lookHelper` (all public fields on `EntityAlive`)
+  are only created server-side (`EntityAlive.Awake`, gated on
+  `ConnectionManager.IsServer`); `hasAI` is set true there for every non-player
+  `EntityAlive` automatically — no `AITask` XML needed. `updateTasks()` is only
+  called when `hasAI && !world.IsRemote() && !IsClientControlled()`, so it is
+  already the server-side hook.
+- **`updateTasks()` is ALSO gated on `Health > 0 && !IsDead()`** (verified 3.0,
+  Pocket Monsters faint-recall bug, 2026-08). Two traps for custom no-death
+  entities that clamp health in a `DamageEntity` override instead of dying:
+  (1) DoT buffs bypass `DamageEntity` entirely — zombie hand items proc injury
+  buffs from the *attacker's* side (`onSelfAttackedOther`, fires regardless of
+  what the target's `DamageEntity` returns), and bleeds drain via
+  `HealthChangeOT` applied by `Stats.Tick`, so health can silently reach 0 and
+  the entity loses its AI tick forever (stands frozen, no exception, no log).
+  (2) `EntityAlive.IsDead()` is `bDead || RecordedDamage.Fatal` — not a pure
+  health check. Any logic that MUST keep running (e.g. a recall/despawn timer)
+  belongs in `OnUpdateLive` (always ticks, guard with `!isEntityRemote`), and
+  while in the pseudo-dead state re-pin `Stats.Health.Value` to ≥ 1 each frame
+  so the `Health <= 0` branch never engages.
+- **If you override `updateTasks()` (to kill vanilla AI) the movement machinery
+  stops being pumped** — vanilla `updateTasks` is what calls
+  `navigator.UpdateNavigation(); moveHelper.UpdateMoveHelper();
+  lookHelper.onUpdateLook();` and polls
+  `PathFinderThread.Instance.GetPath(entityId)` →
+  `navigator.SetPath(path, path.speed)`. Call those yourself in your override
+  or `SetMoveTo`/`FindPath` silently do nothing.
+- **`moveHelper`/`navigator` DO NOT WORK on custom-model entities**
+  (`ModelType Custom` prefab with a plain `Animator`):
+  `EntityMoveHelper.UpdateMoveHelper` dereferences `emodel.avatarController`
+  unguarded (`avatarController.IsRootMotionForced()`), which is null without a
+  vanilla `AvatarController` → per-tick NullReferenceException spam the moment
+  the entity spawns (Pocket Monsters squirtle bug, July 2026). The same applies
+  to anything that funnels into the move helper: `SetMoveTo`, navigator paths,
+  `FindPath` consumption, `lookHelper.onUpdateLook`.
+- What DOES work — drive the inputs `MoveEntityHeaded` reads. `updateTasks()`
+  runs immediately before `MoveEntityHeaded(moveDirection, isMoveDirAbsolute)`
+  in `EntityAlive.OnUpdateLive`, so per tick:
+  `SetMoveForwardWithModifiers(speed, 1f, 0f, false)` (sets `speedModifier`;
+  call FIRST — it resets `moveDirection` to relative-forward), then
+  `MakeMotionMoveToward(dirX, dirZ, 0.02f, 1f)` with a normalized horizontal
+  direction (for non-RootMotion entities it just sets `moveDirection` +
+  `isMoveDirAbsolute = true`). Gravity/collision/step-up still come from the
+  entity's character controller. Stop with `SetMoveForward(0f)` (zeroes
+  `motion.x/z`). Turn with `RotateTo(entity, dYaw, dPitch)` — pure field math,
+  safe on custom models; skip `SetLookPosition`/`lookHelper` (cosmetic head-look
+  for vanilla rigs only).
+- On vanilla-rig entities the moveHelper route works as vanilla EAI does:
+  `moveHelper.SetMoveTo(pos, canBreakBlocks, speed)` re-issued every tick
+  (expiry 10 ticks), A* via `entity.FindPath(pos, speed, canBreak, null)`
+  (namespace `GamePath`; throttle with
+  `PathFinderThread.Instance.IsCalculatingPath`; `GetPath()` can return null),
+  and if you override `updateTasks()` you must pump
+  `navigator.UpdateNavigation(); moveHelper.UpdateMoveHelper();` yourself.
+- Speeds are the XML `MoveSpeed` scale: default **1f** if the property is
+  absent (fast!); zombie-walk ≈ 0.13–0.55, run ≈ 0.85–1.1+. `GetMoveSpeed()` /
+  `GetMoveSpeedAggro()` read `MoveSpeed` / `MoveSpeedAggro` ("walk, max").
+
+**Adding a MOD entity class to zombie target lists (verified 3.0, Pocket
+Monsters combat phase, 2026-08):**
+
+- The `class=` tokens in `SetNearestEntityAsTarget` / `SetAsTargetIfHurt` /
+  `ApproachAndAttackTarget` resolve through `EntityFactory.GetEntityType`,
+  which is a switch of ~10 vanilla names with a `Type.GetType(name)` fallback —
+  **mod-assembly types resolve to null**, and you cannot write
+  `MyType, MyAssembly` in the list because commas are the list separator.
+  Fix with a tiny Harmony postfix:
+  ```csharp
+  [HarmonyPatch(typeof(EntityFactory), nameof(EntityFactory.GetEntityType))]
+  static class Patch { static void Postfix(string _className, ref Type __result) {
+      if (__result == null && _className == "EntityMyThing") __result = typeof(EntityMyThing); } }
+  ```
+- Parser layouts (get these wrong and `StringParsers.ParseFloat` throws on a
+  class name): `SetNearestEntityAsTarget` takes **(class, hearDist, seeDist)
+  triplets** (0 = entity default, negative = no sense scaling);
+  `ApproachAndAttackTarget` takes **(class, chaseTimeMax) pairs** and a bare
+  trailing class ends the list — insert new pairs BEFORE a bare trailing
+  entry like `EntityAnimal`. `SetAsTargetIfHurt` is a plain class list.
+- The template's `AITask`/`AITarget` are single multiline pipe-separated
+  property values — patch by `<set xpath="//entity_class[@name='zombieTemplateMale']/property[@name='AITarget']/@value">`
+  with the entire new value.
+- **No faction gating for non-player targets**: `EAITarget.check` only tests
+  alive, `IsIgnoredByAI`, home distance, `CanSee`, and (players only) stealth.
+  A modded target needs no `Faction` property to be attacked.
+- Retaliation: damage a zombie with
+  `new DamageSourceEntity(EnumDamageSource.External, EnumDamageTypes.Bashing, attackerEntityId)`
+  and `SetAsTargetIfHurt` turns it on the attacker — provided the attacker's
+  class is in that list too (same GetEntityType caveat).
 
 ---
 

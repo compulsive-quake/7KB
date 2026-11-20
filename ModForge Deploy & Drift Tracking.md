@@ -16,8 +16,22 @@ the deployed folder. Two writers bump them:
 - **the per-mod Claude Stop hook** (`.claude/modforge-bump-id.cjs`), a
   git-status-based safety net at end of each Claude turn.
 
+Registered projects can opt out through the per-mod `mods.deployable` SQLite
+flag. When false, ModForge does not start recursive drift watching or include
+the project in pending deploy UI; every renderer queue trigger is rejected by
+the central `enqueueDeploy` guard, and `deploy.rs` rejects direct runs too.
+The non-recursive `.modforge-deploy` watcher still consumes markers but emits
+no deploy request.
+
 The deploy modal **skips the game-shutdown preflight when only `xui`/`assets`
 drift is pending**. That makes misclassification dangerous, not just cosmetic.
+
+## Manual deploy controls
+
+The Deploy button in a mod tab enqueues that tab's mod through the renderer
+store's central `enqueueDeploy` path. Because it is an explicit deploy action,
+it also clears `deployHeld`, allowing a queue parked by a prior modal cancel to
+drain again. The toolbar Deploy button uses the same held-queue convention.
 
 ## Failure mode: deploy fails with robocopy exit 8/9 while the game runs
 
@@ -51,6 +65,30 @@ the modman template):
   one unnecessary restart; under-flagging breaks deploys);
 - git OK + clean tree → bump nothing (previously bumped `assets` for every
   no-change turn).
+
+## Failure mode: perpetual "Out of date" right after successful deploys
+
+Symptom: the deploy runs green ("successful"), but the toolbar pill flips
+back to **Out of date** almost immediately, every time. Root cause (found on
+Oppressor, 2026-07): the Stop hook classified **every line of
+`git status --porcelain`** — i.e. ALL uncommitted files, cumulative — not
+just the files the turn actually changed. Any repo that keeps changes
+uncommitted (which is the normal working state) re-bumped its counters on
+**every Claude turn end**, including read-only turns, so the source counter
+always jumped ahead of the freshly-synced deployed counter. A second bug in
+the same block: a **clean** tree took the `dirty.length === 0` branch that
+was meant for "no git" and bumped `assets` unconditionally.
+
+Fix (in the `claude_hook.rs` template, 2026-07): gate every candidate file on
+**mtime newer than `.modforge-state.json`'s own mtime** — the exact heuristic
+modman's manual Refresh (`source_watch_scan`) already used. Stale dirt bumps
+nothing; a fresh edit still bumps its kind. The no-git fallback became a
+recursive mtime walk (same gate, same ignore list) instead of a blind
+`assets` bump, so non-git mods get correct per-kind classification too.
+Rollout: `ensure_bump_hook` re-stamps `.claude/modforge-bump-id.cjs` at
+Claude-session start whenever the content differs from the app's baked
+template — which also means a hand-fixed per-mod copy gets **reverted by an
+older running ModForge build**; the app must be rebuilt for the fix to stick.
 
 ## Reproducing a modforge deploy outside modman
 

@@ -11,7 +11,8 @@ too — see [AC D Tachometer Port (IMGUI gauge HUD)](<AC D Tachometer Port (IMGU
 ```
 content/cars/<car>/
   <car>.kn5          main model (LOD A); *_lod_b.kn5 etc. are distance LODs
-  data.acd | data/   physics ini (encrypted acd; NOT needed if reusing donor physics)
+  data.acd | data/   physics ini — USED since 2026-07 (gear ratios, rpm range,
+                     torque curve, brake-light meshes); see the data.acd section
   sfx/<car>.bank     FMOD Studio bank with all car audio + GUIDs.txt
   skins/<skin>/      livery texture overrides (match by texture file name)
   ui/ui_car.json     display name, brand, class (often malformed JSON — parse leniently)
@@ -401,6 +402,63 @@ generated mod now ships these (existing mods must be regenerated to get them):
   the velocity vector (2 s, capped 96 m) so road decorations don't pop in at
   speed; SP/integrated-host only (`ConnectionManager.IsServer`).
 
+### data.acd decryption + per-car drivetrain (carspec.json, added 2026-07)
+
+`data.acd` is a trivially-obfuscated container, NOT real encryption
+(`AssettoCar/src-tauri/src/pipeline/acdata.rs`; fixture packer in
+`tools/make_fixture.py`):
+
+- **Key**: eight small checksums over the car FOLDER name (rename the folder
+  → undecryptable; a known AC quirk), joined `"%d-%d-%d-%d-%d-%d-%d-%d"`.
+  Faithful port of the community algorithm (ZenHax / lt_acd.py). Porting
+  gotchas: keys 1/2/4/5/6 are add/mul/sub only → wrapping u64 keeps the
+  reference-bigint low byte; 3/7/8 divide but stay tiny → i64 truncating
+  division matches Python's `int(a/b)`. **key5's index dance nets a +4
+  stride** (`i-=1` then `i+=5`), not +5 — only shows up on names ≥ ~10 chars.
+  Test values pinned in `acdata.rs` (`generate_key("toyota_supra_a90")` =
+  `83-148-63-164-62-95-55-49`).
+- **Container**: optional 8-byte header when the first i32 is negative, then
+  per entry: u32 nameLen, name, u32 size, and size×4 bytes where only every
+  4th byte matters; plain byte = `stored - key[i % keylen]` (mod 256).
+- Files used: `drivetrain.ini` `[GEARS]` COUNT/GEAR_N/GEAR_R/FINAL;
+  `engine.ini` `[ENGINE_DATA]` MINIMUM (idle) / LIMITER (redline) +
+  `[HEADER] POWER_CURVE`; that .lut (`rpm|torque` rows — AC's "power.lut"
+  holds TORQUE Nm, power is derived); `lights.ini` `[BRAKE_n] NAME=` = the
+  kn5 NODE names of brake-light meshes. AC INIs need `;` and `//` comment
+  stripping, mixed-case keys.
+
+Everything lands in `<mod>/carspec.json` (keyed by entityClass, scanned
+across all loaded mods like liveries) feeding the runtime's `AssettoCarSpec`:
+gear ratios, final drive, idle/redline, torque curve (peak clamped 400–800 Nm
+— the donor 1550 kg physics is only fun in that band; curve rescaled to the
+clamp), topSpeed = redline in top gear × wheel radius (measured, from the
+Unity report) clamped 25–75 m/s and substituted into `velocityMax_turbo` as
+`{{TOP_SPEED}}`. Missing data → donor Supra values, so pre-carspec mods keep
+working.
+
+**SupraDrive port (`AssettoDrive.cs`)**: the whole manual-gearbox model
+(N-speed + reverse, torque curve, clutch-slip launch, 0.2 s shift cut,
+auto/manual with GTA brake-to-reverse, handbrake = 6000 Nm rear + 0.45× rear
+side grip, v² downforce + aero drag, speed-sensitive steering, CanTurbo
+pinned false) generalized over `AssettoCarSpec`. `AssettoDrivetrain.Sample`
+prefers the real gearbox when the local player drives; the speed-band
+synthesis stays as the passenger/fallback path (band table scaled by
+topSpeed/70). Tach dial (8k/9k/10k/…) now picks per car from the spec
+redline — the theme cache must reload when the driven car's redline changes
+dial band. Rebindable controls (`AssettoControls` + IMGUI dialog, radial
+command `assettocar_controls`) persist machine-wide to
+`GameIO.GetUserGameDataDir()/assettocar_controls.json` together with the
+AutoShift preference; polling is raw Input/InControl so the game's own
+vehicle bindings are never touched (needs an `InControl.dll` reference).
+
+**Brake lights**: the body bake merges geometry per MATERIAL, so lights.ini's
+node names are resolved to material names during the Unity build (Walk marks
+nodes under a BRAKE name; paint material excluded — it belongs to
+dye/livery), the `_EMISSION` variant is baked there (a runtime
+`EnableKeyword` alone can't ship the shader variant in a bundle), names go
+into the report → carspec `brakeLightMaterials`, and `AssettoBrakeLights`
+clones those slots and drives `_EmissionColor` from `Vehicle.CurrentIsBreak`.
+
 ### Livery system (added 2026-07)
 
 AC skins are texture overrides by exact file name in `skins/<skin>/`; only
@@ -479,3 +537,37 @@ Gotchas hit while building this:
   car end-to-end without the UI: set `AC_CAR_PATH` (+ optional
   `AC_MOD_NAME`/`AC_OUT_DIR`), then
   `cargo test --test convert_real -- --ignored --nocapture`.
+
+## Content-Manager "garage maker" cars ship 1x1 stub textures in the kn5
+
+Some heavily-edited CM cars (e.g. `axis_s15_garagemak`) embed **only 1x1
+placeholder textures in the kn5** — the real full-res textures live per-skin
+in `skins/<skin>/`. Symptom after import: the whole car renders as one flat
+solid-color blob (the stub's color; garagemak's stubs are pure blue RGBA
+0,0,255). It reads as "corrupted geometry" but the mesh is fine — it's an
+untextured surface plus z-fighting between the car's many overlapping
+coplanar body shells, all now the same flat color.
+
+How to spot it: `dump_kn5_mats.py` shows the texture table; if every entry is
+~70 bytes (a 1x1 PNG, even with a `.dds` name — CM mislabels), the kn5 has no
+real textures. Confirm with the extract check: all embedded sizes identical
+and tiny. The real textures are in `skins/*/` (garagemak: `akko_fukai_silver`
+carries the 4096² `BODYUV1.dds`; other skins only override the detail/carpaint
+layer, so no single skin has the complete set).
+
+Pipeline gap (as of 2026-07): `AssettoCarBuilder.WriteTextures` reads **only
+the kn5's embedded texture table**, and `liveries.rs` pulls only the paint
+albedo/detail per skin for the runtime dye system — neither stages a base
+skin's textures over the stubs for the Unity build. Normal AC cars embed
+full textures so this never bites; stub-texture cars come out blank.
+Fix direction: detect stub textures (tiny / 1x1) and, for each texture name
+the materials reference, source the file from a skin folder (prefer the skin
+that covers the most referenced names) before building materials, falling
+back to the embedded blob only when no skin provides it — this mirrors AC's
+own "skin overrides kn5 texture by filename" behavior.
+
+Debug helper added: `AssettoCar/tools/dump_kn5_nodes.py <car.kn5>` walks the
+full node tree and reports per-mesh transformed vertex/index counts, bounds,
+NaN positions and non-unit normals — used to prove garagemak's geometry bakes
+to a clean 1.91×1.29×4.74 m car (no decode/winding bug), isolating the fault
+to textures.

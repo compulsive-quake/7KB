@@ -470,3 +470,36 @@ world.SetBlocksRPC(changes);
   physically are.
 - If a control block (button panel) rides inside the moving box and your mod keys
   data by its position, remap the key every step.
+
+## Re-placing a secure/composite block wipes its owner ("container locked")
+
+Capturing a tile-entity block, removing it, then re-placing it with `SetBlocksRPC`
+silently strips the block's **owner**. The block-add fires
+`BlockCompositeTileEntity.OnBlockAdded` → `TileEntityComposite.OnBlockAdded(pos,
+bv, _owner)`, which does `Owner = _owner` **unconditionally**. A programmatic
+re-place has no placer, so `_owner` is null → the composite ends up owner-less.
+
+Consequence for lockable blocks (elevator/vault doors, secure chests): an
+owner-less composite reads `IsLocked()` with no valid owner, so
+`TEFeatureLockable.AllowBlockActivationCommand` disables lock/unlock/keypad
+(they're gated on `LocalPlayerIsOwner()`), and opening shows "container locked".
+Symptom: "sometimes the elevator door won't open and lock/unlock does nothing" —
+only the doors/chests that actually *rode* the car, because only those get
+re-placed. Re-adding the captured `TileEntity` object in the same frame does NOT
+reliably save you: the block-add's `OnBlockAdded` can run *after* your re-add and
+reset `Owner` on your own TE.
+
+Fix (Elevator): a Harmony prefix on `TileEntityComposite.OnBlockAdded` that, while
+a relocation flag is set, keeps the existing owner when the incoming `_owner` is
+null (`if (relocating && _owner == null && __instance.Owner != null) _owner =
+__instance.Owner;`). Scope it with a mover flag held from the re-place through the
+post-landing linger (so a deferred block-add is still covered) so normal
+placement/removal is untouched. `TileEntityComposite.Owner` is a public get /
+private set; assign via `SetOwner(id)` (which calls `SetModified()`).
+Blocks already stranded owner-less in an existing save aren't fixed by
+prevention — recover them by claiming the block for the local player
+(`PlatformManager.InternalLocalUserIdentifier`, in the `Platform` namespace) from
+a code path that isn't lock-gated (Elevator does it when the door's own Settings
+radial command opens). Reference: `Elevator/src/ElevatorMover.cs`
+(`Relocating`, `Patch_TileEntityComposite_OnBlockAdded`),
+`src/BlockElevatorDoor.cs`.

@@ -6,10 +6,12 @@ Part of the [7DTD Modding Knowledgebase](README.md). Covers adding translated te
 
 ## File Location
 
-- **3.0.0+:** `Config/Localization.csv` — the game renamed the file; `Localization.txt` is **silently ignored** (decompiled `Localization.LoadPatchDictionaries` hardcodes `_folder + "/Localization.csv"`; `ModManager.LoadLocalizations` passes `mod.Path + "/Config"`). Symptom: raw keys like `vehicleFooPlaceable` shown in tooltips, no error anywhere. Ship both names if a mod must work on 2.x and 3.0 (found 2026-07-15 — the Supra mod's `.txt` is also dead on 3.0.0 for this reason).
+- **3.0.0+:** `Config/Localization.csv` — the game renamed the file; `Localization.txt` is **silently ignored** (decompiled `Localization.LoadPatchDictionaries` hardcodes `_folder + "/Localization.csv"`; `ModManager.LoadLocalizations` passes `mod.Path + "/Config"`). Symptom: raw keys like `vehicleFooPlaceable` shown in tooltips, no error anywhere. Ship both names if a mod must work on 2.x and 3.0 (found 2026-07-15 — the Supra mod's `.txt` is also dead on 3.0.0 for this reason; FPV likewise, fixed 2026-07-28). Quick audit: the `[MODS] Loading localization from mod:` lines in `Player.log` list **exactly** the mods shipping a `.csv` — any mod folder missing from that list is running with no localization at all.
 - **Pre-3.0:** `Config/Localization.txt`.
 
 > **Gotcha:** Put mod localization under `Config/`, not at the mod root. A root-level file may be copied by deployment but will not be picked up by the game. Check `Player.log` for `[MODS] Loading localization from mod: YourMod`; if that line is missing, the game did not load the mod's localization file.
+
+> **Line breaks:** write a literal backslash-n (`\n`) inside the field, which is what vanilla does (`Melee Damage +150%\nRanged Damage 0`). Do not use a quoted multi-line CSV field. Text shown in the main menu (connect dialogs, message boxes) needs `x` in the `UsedInMainMenu` column.
 
 Patch CSVs are merged **by header column name** (case-insensitive), so a mod file without the newer vanilla columns (e.g. `KeepLoaded`, added in 3.0.0) still maps `english` correctly.
 
@@ -70,6 +72,25 @@ xuiCraftingTip,windows,XUi,,,Use <<|resourceWood|>> to build this item.
 ```
 
 The game renders this as a styled hyperlink to the `resourceWood` item page.
+
+---
+
+## Prefab / POI Display Names
+
+`Prefab.LocalizedName` is nothing more than `Localization.Get(PrefabName)` where
+`PrefabName` is the prefab's filename without extension (verified by decompiling
+`Prefab`, 3.0 build, 2026-08). Consequences:
+
+- You do **not** need to `Prefab.Load(...)` (even header-only) to get a POI's
+  player-facing name — call `Localization.Get(fileNameNoExtension)` directly.
+  `Localization.Get` returns the key itself when no entry exists, so compare
+  against the name to detect "no localized name".
+- Gotcha that bit PrefabPlacer's browser search (fixed 2026-08-07): building a
+  search haystack at catalog time from filename+tags and appending the localized
+  name later, when tile meta lazy-loads, makes search results depend on what has
+  scrolled into view — queries matched only the display name miss until the
+  entry is shown once. Resolve display names eagerly at catalog build instead;
+  it's a dictionary lookup, no file I/O.
 
 ---
 

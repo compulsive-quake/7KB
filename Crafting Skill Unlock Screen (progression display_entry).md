@@ -76,7 +76,9 @@ Goal: FPV mod's `fpvDroneLauncher` shares the Robotic Drone's lvl-76 row and rea
 ```
 
 Plus: a `learnable` recipe named `fpvDroneLauncher`, `UnlockedBy="craftingRobotics"`
-on the item, and a `Localization.txt` key `fpvDroneRoboticsUnlockRow`.
+on the item, and a `Localization.csv` key `fpvDroneRoboticsUnlockRow` (see
+[[Localization]] — a `.txt` file is silently ignored on 3.0, which leaves this row
+labelled with the raw key).
 
 **Localization comma gotcha:** the label contains a comma, so the CSV value MUST be
 quoted: `fpvDroneRoboticsUnlockRow,progression,Attribute,FALSE,FALSE,"Robotic Drone, FPV Drone"`.
@@ -87,7 +89,24 @@ quoted: `fpvDroneRoboticsUnlockRow,progression,Attribute,FALSE,FALSE,"Robotic Dr
 
 `resourceElectricParts` (Electric Parts), `resourceDuctTape` (Duct Tape),
 `gunBotRoboticsParts` (Robotics Parts), `resourceScopeLens` (Lens),
-`thrownGrenade` (Grenade), `resourceMechanicalParts` (Mechanical Parts).
+`resourceScrapPolymers` (Scrap Polymers), `thrownGrenade` (Grenade),
+`thrownGrenadeContact` (Contact Grenade — note the `Contact` suffix; there is no
+plain `contactGrenade`), `resourceMechanicalParts` (Mechanical Parts).
 
 All of the above (recipes/progression/items) are **restart-bucket** load-baked XML;
-`Localization.txt` is xui (hot-reloadable).
+`Localization.csv` is xui (hot-reloadable).
+
+---
+
+## "My new recipe/progression XML does nothing" — check it actually shipped
+
+Before debugging XPath, confirm the file is **in the deployed mod folder**
+(`<GameDir>\Mods\<Mod>\Config\`). A `deploy.ps1` that copies a hand-listed set of
+config files (`Copy-Item ...\Config\items.xml`, `...\Config\entityclasses.xml`, …)
+silently omits any config added later — the new `recipes.xml` / `progression.xml`
+never reach the game, no error is logged, and **modman `status` still reports
+`green`** because its drift counters track source edits, not what was copied.
+Symptom: "the recipe isn't in the crafting menu and the skill row is unchanged."
+Fix: copy the whole folder — `Copy-Item -Path "$ScriptDir\Config\*" -Destination
+"$ModDest\Config" -Recurse -Force` (non-destructive, so runtime-written files like
+`fpv_settings.json` in the destination survive). Hit on FPV 2026-07-28.

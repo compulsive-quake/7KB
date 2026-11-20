@@ -83,7 +83,29 @@ public class BlockMyBlock : Block
 
 For face-aware solidity (partial shapes), use `Block.IsMovementBlocked(world, pos, blockValue, face)`.
 
+### ModelEntity blocks hover on terrain; `TerrainAlignment` ignores 1x1 footprints (hit 2026-08, Pocket-Monsters heal machine)
+
+A ModelEntity block placed on terrain (roads, dirt) sits on the block grid
+while the terrain surface dips below it, so the model visibly floats.
+Vanilla's fix is `<property name="TerrainAlignment" value="Vehicle"/>`
+(`TerrainAlignmentUtils.AlignToTerrain` — sinks AND tilts the model to the
+surface), **but it early-outs unless the placement bounds exceed 1 in x or
+z** — it only works for multi-cell footprints like the wrecked cars. For a
+1x1-footprint block, snap manually in
+`OnBlockEntityTransformAfterActivated`: `SetActive(false)` the model (the
+self-hit guard vanilla uses), `Physics.Raycast` down from ~1.5 m above the
+model origin at a few footprint points with vanilla's surface mask
+`1082195968`, re-activate, then shift `model.position` down by
+`(origin.y - highest hit.y)` when the gap is in (0.02, 1). Runs are
+idempotent (second call sees gap ≈ 0). See
+`Pocket-Monsters/src/BlockPocketMonsterHealStation.cs` `SnapModelToGround`.
+
 ### `Shape="ModelEntity"` blocks: colliding ≠ shootable (hit 2026-07, Elevator panel)
+
+> **Building an interactable/shootable block? Follow the step-by-step
+> checklist in [[Interactable Blocks - The T_Block Recipe]] — it exists
+> because this exact bug has recurred across multiple mods.** The section
+> below is the mechanics deep-dive behind it.
 
 Symptom: you can't walk through the block, but bullets pass through and it can
 never be damaged or destroyed. The two use completely different paths, and a
@@ -122,7 +144,24 @@ editor, so this only bites **prefabs built in code**. Root-collider models get
 the lookup for free (`FindRoot` returns the root itself) but pay for it: the
 root collider flips `BlockShapeModelEntity` to `isCustomBounds` and recomputes
 `GetBounds` as `rotation * colliderBounds + ModelOffset + (.5,0,.5)`, which
-misplaces the bounds for a block with a non-zero `ModelOffset`.
+misplaces the bounds for a block with a non-zero `ModelOffset` (note the
+**default** `ModelOffset` for `BlockShapeModelEntity` is `(0, 0.5, 0)`, not
+zero — see `BlockShapeModelEntity.Init`).
+
+> **You cannot bake `T_Block` (or any custom tag) into an asset-bundle
+> prefab from a mod's own Unity project.** Unity serializes a GameObject's
+> custom tag as an *index* into the building project's tag table
+> (`m_Tag = 20000 + index`); at load the game resolves that index against
+> **its own** table, so the object comes up with an unrelated tag and every
+> tag-switch path above silently fails — block can't be focused, gets no
+> `(E)` prompt, and bullets pass through, while movement collision still
+> works (it ignores tags). Verified 2026-08-06 on Pocket-Monsters' heal
+> stations: UnityPy shows `m_Tag = 20000` in the bundle and the placed block
+> was unfocusable despite a correct root BoxCollider. Fix: leave the prefab
+> untagged and set `ebcd.transform.tag = "T_Block"` at runtime in the
+> block's `OnBlockEntityTransformAfterActivated` override (or create the
+> collider child at runtime like the Elevator mod does) — in-process tag
+> assignment uses the game's own table.
 
 ### Exact-shape collision — don't approximate blocks as full cubes (C#)
 

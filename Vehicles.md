@@ -5,6 +5,10 @@ vehicles — entity setup, the `vehicles.xml` schema, the mount/dismount
 pipeline, the camera/pose system, and how to ride a kinematic prefab with
 fully scripted locomotion (e.g. a hover bike or flying mount).
 
+Modded vehicles rendering flat/matte with no reflections? See
+[Vehicle Reflections (Shiny SSRR)](<Vehicle Reflections (Shiny SSRR).md>) —
+the game's SSR is opt-in per renderer and bundles can't ship the component.
+
 ---
 
 ## ⚠️ Game update ~2026-06-29 (Steam buildid 23906531) — Entity API break
@@ -178,6 +182,22 @@ Key facts:
   `UIAtlases/UIAtlas/ui_game_symbol_<icon>.png` (Oppressor does the same).
   Enable it in `AllowActivationCommand` (unknown ids default to disabled)
   and handle it in `OnEntityActivated`.
+- **Custom rebindable inputs (Supra "Controls" dialog, 2026-07):** for extra
+  vehicle actions, poll raw input instead of the vanilla action set —
+  `Input.GetKey(Down)` for keyboard and InControl for pads:
+  `InputManager.ActiveDevice.GetControl(InputControlType.X).WasPressed/
+  IsPressed` (InControl.dll ships with the game; `ActiveDevice`/`GetControl`
+  are null-safe, returning inert null objects with no pad attached). Binding
+  capture = iterate all `KeyCode`s with `GetKeyDown` (skip Mouse0/1, Escape,
+  and `>= JoystickButton0` — pads go through InControl) plus a whitelist of
+  `InputControlType` buttons (exclude triggers/sticks: they're the drive
+  axes). Gotcha: raw polling ignores `SetControllable(false)`, so gate it
+  while any custom IMGUI dialog is open or typing will shift gears. Gotcha:
+  `[Preserve]` is ambiguous once `using InControl` is in scope — qualify as
+  `[UnityEngine.Scripting.Preserve]`. Machine-level settings (bindings)
+  belong in `GameIO.GetUserGameDataDir()` (%APPDATA%\7DaysToDie) — survives
+  redeploys (mod `Config/` is wiped) and spans saves (save-dir scheme is
+  per-save).
 - **Custom car paint vs the dye system (Supra 2026-07):** to let players pick
   arbitrary colors, neutralize the paint material once
   (`mat.mainTexture = Texture2D.whiteTexture`) and write `mat.color`; get the
@@ -426,6 +446,16 @@ being clamped ramps. In `EntityVehicle.FixedUpdate`:
   (`moveForward < 0`) or turbo (`running && CanTurbo && moveForward != 0`)
   swap it. So the cap sits at the forward value while you idle, and is
   already there when you press W.
+- **Disabling turbo entirely (Supra 2026-07):** set `vehicle.CanTurbo = false`
+  — it's the third leg of the engage check above (`Vehicle`/`EntityVehicle`
+  themselves only write it in the field initializer). With it false,
+  Shift never swaps in turbo torque/caps, `IsTurbo` stays false (so no turbo
+  fuel/stamina drain), and the tuner's turbo fields become inert. Like all
+  Vehicle stats it resets on entity reload, so re-assert it every tick (the
+  Supra does it in `FixedUpdate` before `base.FixedUpdate()`). Note the
+  separate `!running → wheelMotor *= 0.5` halving still keys off `running`
+  alone, but that path only runs when a custom drive model isn't overriding
+  `SetWheelsForces`.
 - `Vehicle.AirDragVelScale` **defaults to 0.997** and multiplies rigidbody
   velocity every 50 Hz FixedUpdate = a continuous decay of −ln(.997)/.02
   ≈ 0.15/s. This, not the clamp, sets true terminal speed: a car pulling at
@@ -1381,6 +1411,53 @@ vehicles:
 | Bike falls under gravity when nobody's on it | Custom prefab with no `useGravity = false` on the synthesized rigidbody |
 | Windows/glass render opaque white (or dye colors the wrong part) | `VehiclePart.SetColors` stomped material slot 0 of the first renderer under the `paint` transform with the tint (white when undyed). Put the car-paint material at slot 0 and author its color in the albedo texture with white `_Color` — see the paint/dye contract above |
 | Placeable item only places on grass / odd blocks, not normal ground | Custom spawn action gates on `Block.shape.IsSolidSpace`, which smooth terrain fails. Use the vanilla raycast + physics hit point instead (see **Placement**) |
+
+---
+
+## ⚠️ Stale saved vehicles freeze ALL chunk meshing (verified 2026-07-31)
+
+A vehicle saved in `vehicles.dat` whose entity class no longer exists (its mod
+was removed or the class renamed) permanently poisons the world the moment its
+chunk loads — the player never has to see it; a remote `ChunkObserver` (FPV
+drone) reaching that chunk is enough:
+
+- `VehicleManager.Update` calls `EntityFactory.CreateEntity(ecd)`; for an
+  unknown class it logs `EntityFactory CreateEntity: unknown type (<hash>)`
+  and then **throws a NullReferenceException** instead of returning null
+  (vanilla's own remove-on-failure branch only runs on a null *return*).
+- The throw escapes `Update`, so the entry is never removed → **retried every
+  frame** (ERR spam every ~30 ms) — and the escaping exception aborts the rest
+  of that frame's world update, including the main-thread pass that drains
+  baked chunk meshes to Unity.
+- The VML pool starves: `ChunkManager mesh regeneration thread blocked for Ns -
+  VML max queued exceeded` … and **no chunk anywhere gets a mesh from then on**.
+  On-screen: only distant imposters/distance mesh render, real blocks never
+  appear, you fall/fly through geometry. Recovers only on world unload.
+
+Log tell: `EntityFactory CreateEntity: unknown type` spam + the VML blocked
+warning within ~1 s of each other. `VehicleManager write #N, id X, null, …`
+lines at save time list the orphans (name `null` = class unresolvable).
+
+Fixes (both applied 2026-07-31):
+
+- **Mod guard** (`FPV/src/FPVStaleVehicleGuard.cs`): Harmony prefix on
+  `VehicleManager.Update` that prunes `vehiclesUnloaded` entries whose
+  `EntityClass.GetEntityClass(ecd.entityClass)` is null (gate on
+  `IsGameStarted` so entityclasses.xml is loaded first). Pruned entries drop
+  out of the save at the next periodic `Save()`.
+- **Save surgery**: `vehicles.dat` is plain binary — header `76 64 61 00 01`
+  (`vda\0` + version), `int32` count, then one `EntityCreationData` record per
+  vehicle. Each record starts with the ECD file-version byte (0x24 = 36 as of
+  July 2026) followed by `int32 entityClass`, `int32 id`. Records are
+  variable-length; locate boundaries by scanning for the version byte + a known
+  entity id, then rebuild the file keeping only good records and fixing the
+  count. Update `vehicles.dat.bak` too (the game falls back to it).
+
+Entity class ids are `EntityClass.FromString(name)` = Mono `string.GetHashCode()`
+(64-bit referencesource variant: `hash1`/`hash2 = 5381`, `h = ((h<<5)+h)^c`
+alternating chars, result `hash1 + hash2*1566083941`) — reproduce it to map a
+logged `unknown type (<hash>)` back to a class name, or to match `.dat` records
+against `entityclasses.xml`.
 
 ---
 

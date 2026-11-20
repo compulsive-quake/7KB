@@ -85,6 +85,31 @@ Gotchas:
   everything in the chunk.
 - `GameManager.bPhysicsActive` is the global SI switch — also too coarse.
 
+## Recipe: pasting a prefab at runtime without collapse (PrefabPlacer pattern)
+
+`Prefab.CopyIntoLocal` writes blocks straight into chunk channels — the stability
+channel stays 0, so the paste collapses (observed 2026-08: a bridge prefab fell the
+instant it was placed; log showed its debris items "fell off the world"). Vanilla
+POIs only stand because `StabilityInitializer.DistributeStability(chunk)` runs at
+chunk decoration. Fix (PrefabPlacer `src/PlacementController.cs`; signatures reflection-verified 2026-08):
+
+```csharp
+bool physicsWas = GameManager.bPhysicsActive;      // static global SI switch
+GameManager.bPhysicsActive = false;
+try {
+    prefab.CopyIntoLocal(world.ChunkCache, pos, true, _bSetChunkToRegenerate: true, FastTags<TagGroup.Global>.none);
+    var si = new StabilityInitializer(world);       // ctor takes WorldBase
+    foreach (affected chunk) si.DistributeStability(chunk);   // vanilla decoration pass
+    // Safety net for SI-invalid prefabs (long bridge spans etc.): any non-air,
+    // non-child cell still at stability 0 gets stamped 15 (terrain-grade).
+    // world.GetStability(bp) / world.SetStability(bp, 15)
+} finally { GameManager.bPhysicsActive = physicsWas; }
+```
+
+Affected chunk range: `World.toChunkXZ` over the prefab's XZ bounds →
+`world.GetChunkSync(cx, cz) as Chunk`. The stamp loop over a big POI volume is a
+few hundred ms worst case — fine for a one-shot placement action.
+
 ## Related
 
 - [Blocks](Blocks.md) — `world.SetBlock` `updatePhysics` param: passing

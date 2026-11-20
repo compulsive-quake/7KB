@@ -22,6 +22,36 @@ Static fields on `WeatherManager`; sentinel values mean "not forced":
 - After changing force fields set `WeatherManager.needToReUpdateWeatherSpectrums = true` and call `WeatherManager.Instance.CloudsFrameUpdateNow()` so the sky updates immediately.
 - **`WeatherManager.Cleanup()` resets all force fields on world exit** — same re-apply caveat as the time freeze.
 
+## Biome atmosphere tint ("smokey" wasteland air) — and forcing it clear
+
+The hazy/smokey look of wasteland (and the tints of desert/snow) is **not
+weather fog** — wasteland's `<Fog>` weather param is 0–5%, same as pine
+forest. It comes from per-biome **color spectrums**: each biome loads an
+`AtmosphereEffect` from `Textures/Environment/Spectrums/<m_SpectrumName>/`
+(sky / ambient / sun / moon / fog / fogfade `.tga` strips) that tints the sky
+and distance haze. `BiomeDefinition.m_SpectrumName` defaults to the biome
+name; a top-level `<spectrum name="..."/>` in biomes.xml overrides it
+(wasteland sets `wasteland`; pine_forest has none → default-ish air).
+Blending across nearby biomes happens in
+`BiomeAtmosphereEffects.getColorFromSpectrum` via `BiomeIntensity`.
+
+**To force clear air everywhere**: set
+`world.BiomeAtmosphereEffects.ForceDefault = true` — a built-in flag (the
+world editor sets it, alongside `SkyManager.SetFogDebug(0f)`) that makes
+`Update()` use `BiomeIntensity.Default` (pure "default" spectrum). Gotchas:
+
+- `BiomeAtmosphereEffects.Init` resets `ForceDefault = false` on every world
+  load — re-apply via a Harmony postfix on `Init` for persistence.
+- `Update()` early-outs while the player stays on the same block; after
+  turning the flag OFF, invalidate the (publicized) `playerPosition` field
+  (e.g. `int.MinValue` vector) or the old air lingers until the player
+  crosses a block boundary.
+- Weather spectrums (Rainy/Stormy/BloodMoon) are separate
+  (`WeatherManager.atmosphereSpectrum`) and still blend on top — rain still
+  looks rainy.
+
+Implementation: zPhone `GodClearAir.cs` ("Clear Air" God-app toggle).
+
 ## Blocking status effects (buffs) on the player
 
 All status effects (bleeding, infection, broken limbs, stun, food/water debuffs) route through `EntityBuffs.AddBuff(string, ...)`. A Harmony prefix returning `false` when `__instance.parent is EntityPlayerLocal` blocks them at the source — removing after the fact via `RemoveBuff` does NOT undo the buff's `onAdded` triggers, so block in the prefix. Resolve the method with a reflection `TargetMethod()` (first `AddBuff` overload whose first param is `string`) because TFP has shipped several signature variants — see the pattern in "Harmony Patching". Implementations: zPhone `GodNoStatusChange.cs`, Scepters `BuffPatch.cs`.

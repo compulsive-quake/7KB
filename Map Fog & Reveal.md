@@ -112,9 +112,37 @@ Related UI facts (verified July 2026 build):
   cb)` (captions are Localization keys; buttons close the box on press). Do
   NOT put a destructive action on `DefaultCancel` — it binds the Esc/Cancel
   hotkey. `MessageButton.Set` takes an InControl `PlayerAction`, so the mod
-  csproj needs a reference to `InControl.dll` even to pass `null`.
+  csproj needs a reference to `InControl.dll` even to pass `null`. Captions
+  are Localization keys — remember 3.0.0 mods need `Config/Localization.csv`,
+  not `.txt` (raw ALL-CAPS keys on buttons = the `.txt` silently ignored;
+  see [[Localization]]).
 - Vanilla pause/play icon sprites: `ui_game_symbol_twitch_pause` /
   `ui_game_symbol_twitch_play` (plain UIAtlas, no `atlas=` attribute needed).
+
+### Save Data Limit hangs a full reveal (AppHang, not a crash)
+
+A finite **Save Data Limit** (`EnumGamePrefs.SaveDataLimit`, MB; read via
+`SaveDataLimit.GetLimitFromPref()`, -1 = disabled) caps the region save dir's
+total bytes. A full reveal generates every chunk (~20KB/chunk on disk → a 6k
+map ≈ 3GB), so it inevitably blows the cap. Verified failure chain
+(2026-07-27, 301 MB cap, 6k map, hang at ~74%):
+
+1. `RegionFileManager.MakeRoomForChunk` **culls (deletes) oldest unprotected
+   chunks from disk** to stay under `maxBytes` — the reveal's own freshly
+   generated terrain gets deleted behind it (and would regenerate later,
+   resetting unprotected player edits in the wild).
+2. When it can't free enough it throws
+   `Failed to clear as much space as requested` from `DoSaveChunks` (spams the
+   log). Unsaved chunks can't unload → in-memory chunk count grows unbounded
+   (log `Chunks:` 6.6k → 12.7k in minutes), heap/RSS climb with it.
+3. Each save cycle re-sorts all `chunksInSaveDir` under `saveLock`; the main
+   thread eventually blocks on it forever → Windows logs **AppHangB1** for
+   `7DaysToDie.exe`. No Unity crash dump — it's a hang, not an exception.
+
+Mitigation: check `SaveDataLimit.GetLimitFromPref()` before starting any
+whole-map generation and refuse with a pointer to `sg SaveDataLimit -1`
+(the pref change propagates live via `RegionFileManager.OnGamePrefChanged`).
+See the guard in Uncover's `UncoverProcess.TryBegin`.
 
 ---
 
@@ -144,20 +172,72 @@ reveal makes every region exist and turns the load into a multi-second lock
 hold = main-thread freeze.
 
 Fix (see `MapDbLoadPatch` in the Uncover mod): Harmony-prefix-replace `Load` to
-(1) bulk-decompress each region into a reusable 512KB buffer and convert chunks
-with `Buffer.BlockCopy` instead of per-ushort reads, and (2) parse regions
-OUTSIDE the lock, locking only for the per-region dictionary insert. Load drops
-to well under a second and the main thread never waits. File format: 4-byte raw
+bulk-decompress each region into a reusable 512KB buffer and convert chunks
+with `Buffer.BlockCopy` instead of per-ushort reads. Load drops to well under a
+second, which makes it fine to keep vanilla's locking. File format: 4-byte raw
 version header, then gzip of 32×32 chunks × 256 little-endian ushorts; an
 all-zero 512-byte chunk slice means unexplored (slot stays null = fog). Set
 `m_dirty = false` / `m_lastRegionPath` on the rebuilt `RegionData` or the next
 save rewrites every region. `Save` also holds the lock across all regions but
 skips clean ones cheaply, so it's only slow right after the reveal itself.
 
+> **⚠ The whole Load MUST stay inside `m_regionsLock` — the lock is the only
+> thing stopping `Save` from deleting the map.** `Save(rootDirectory)` ends by
+> DELETING every on-disk `r.X.Y.7rm` whose region is not in `m_regions` (orphan
+> cleanup). Load and Save run on separate ThreadManager tasks; vanilla's
+> whole-load lock is their only mutual exclusion. An early version of
+> `MapDbLoadPatch` released the lock between regions to keep the main thread
+> responsive — a periodic player-data save then interleaved with a half-done
+> load, saw ~50 of 144 regions, and deleted the other ~90 files, erasing a
+> fully-uncovered map (2026-07-30; log tell: `Failed to delete region … being
+> used by another process` followed by a wall of `FileNotFoundException` from
+> the loader). Speed up the parsing, never the locking.
+
 The original ~9s freeze turned out to be TWO stacked causes: the lock hold
 above, plus the HUD minimap's first full-window redraw writing ~1M texels
 through `GetRawTextureData<Color32>()` (~5s by itself) — see
 [Texture2D Pixel Writes (GetRawTextureData vs SetPixels32)](Texture2D%20Pixel%20Writes%20(GetRawTextureData%20vs%20SetPixels32).md).
+
+---
+
+## Multiplayer: revealing a remote client's map (dedicated server)
+
+Verified against the decompiled Nov 2026 Steam build (Uncover 0.3.1 Map Uncover
+Kit; **not yet tested in-game on a dedicated server**).
+
+- **Two fog DBs per remote player.** The server creates one at login
+  (`GameManager` ~L3409: `TryCreateOrLoad(..., GameIO.GetPlayerDataDir(),
+  cInfo.InternalId.CombinedString)`, saved in `SavePlayerData`). The client
+  keeps its own local one (`GameIO.GetPlayerDataLocalDir()` +
+  `persistentLocalPlayer.PrimaryId.CombinedString`), and it **only saves on
+  disconnect/shutdown**. `GameManager.SaveLocalPlayerData()` writes to
+  `GetPlayerDataDir`, which is the wrong dir on a client. Flush a client's DB
+  with `ThreadManager.AddSingleTask(db.SaveAsync, new
+  IMapChunkDatabase.DirectoryPlayerId(GameIO.GetPlayerDataLocalDir(), id))`.
+- **Vanilla streaming is map-view driven, not push.** The client's open map
+  sends `NetPackageMapPosition` (map center). The server's
+  `GetMapChunkPackagesToSend` then sends the 17×17 chunks around it that are in
+  the server's DB and not yet sent (`m_chunksSent`). Writing only to the server
+  DB therefore shows up only as the player pans the map, and never on the minimap.
+- **Push it yourself with vanilla `NetPackageMapChunks`.**
+  `Setup(entityId, List<int> dbKeys, List<ushort[]> pieces)` copies both lists.
+  The key is `IMapChunkDatabase.ToChunkDBKey(cx, cz)`, the count is a `ushort`,
+  and `Compress => true`. Its client-side `ProcessPackage` does
+  `mapDatabase.Add(chunks, pieces)` (sets network-data-available, so an open
+  `XUiC_MapArea` refreshes). Uncover sends ~128 chunks per package via
+  `clientInfo.SendPackage(...)`.
+- **A client can't generate chunks**: only server-side observers load chunks.
+  So the server runs the `UncoverVisitor` walk and, per chunk, adds
+  `GetMapColors()` to the player's server DB (persistence and re-send source)
+  and to the push batch. A dedicated server can run the walk fine
+  (`AddChunkObserver(..., -1)` + coroutine).
+- Re-sending a finished map: iterate the world chunk rect and send
+  `serverDb.GetMapColors(WorldChunkCache.MakeChunkKey(cx,cz))` in paced batches.
+  No generation is needed.
+
+See `UncoverRemoteJobs` / `UncoverClient` / `ItemActionUncoverMapKit` in the
+Uncover mod. For mod-defined NetPackages, see
+[Networking - Connecting and Chat](Networking%20-%20Connecting%20and%20Chat.md#custom-netpackages-from-a-mod).
 
 ---
 
@@ -169,6 +249,12 @@ through `GetRawTextureData<Color32>()` (~5s by itself) — see
 extending `ConsoleCmdAbstract`; it auto-registers. No Harmony, no `IModApi`
 wiring required for the command itself.
 
+- **A client's console forwards non-`IsExecuteOnClient` commands to the
+  server.** `Execute` runs there with `_senderInfo.RemoteClientInfo` set (null
+  for the local/host console). Branch on it, or a client's command acts on the
+  *host's* `GetPrimaryPlayer()`. `DefaultPermissionLevel` defaults to 0
+  (admin-only on servers), so player-facing features need an item or UI rather
+  than a command.
 - Command is invoked in the F1 console **without** a leading slash: `uncover`,
   not `/uncover` (the slash form is chat commands).
 - **`ConsoleCmdAbstract`'s overridable methods are `public`, not `protected`, in

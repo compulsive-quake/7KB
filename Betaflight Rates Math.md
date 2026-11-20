@@ -44,6 +44,44 @@ factor `= 1 − tpa · clamp01((thr − bp)/(1 − bp))`, computed from the
 PID loop applies the factor to the commanded rates instead — same knob, same
 direction (more TPA = softer response at high throttle).
 
+## Airframe size = thrust + drag, NOT a speed cap
+
+In FPV, `ForwardSpeed`/`ReverseSpeed` on the item's `Action0` only drive **Arcade**
+mode (`UpdateArcadeFlight` moves along facing at that scalar). **Acro and Angle
+ignore them entirely** — top speed there falls out of the force balance in
+`UpdateAcroFlight`. So lowering `ForwardSpeed` to make a small drone slower does
+nothing for anyone flying Acro/Angle; the airframe still flies the 5"'s physics.
+(Hit on the FPV Tiny Drone 2026-07-28: `ForwardSpeed` had been cut to 5.0 twice and
+the drone was still a 36 m/s 5" quad in Acro.)
+
+Steady-state top speed, from `thrust · up + leanDrive − gravity − drag` with
+`leanDrive = sinθ · T · AcroForwardDrive`:
+
+```
+level flight:  T·cosθ = G                      → sinθ = √(T² − G²)/T
+horiz accel :  T·sinθ·(1 + AcroForwardDrive)   = √(T² − G²)·1.5   (drive = 0.5)
+top speed   :  solve  cq·v² + cl·v = that
+terminal descent (throttle chopped): solve  cqᵥ·v² + clᵥ·v = G
+```
+
+Scale an airframe with two multipliers rather than new constants — `ThrustScale`
+on `Idle/MaxThrust` (= thrust-to-weight) and `DragScale` on both drag coefficients
+(= drag-to-mass ratio). Applied on top of the pilot's Options tune so the sliders
+keep working. Worked values (Gravity 16, MaxThrust 75, cq/cl 0.08/0.24,
+cqᵥ/clᵥ 0.045/0.04):
+
+| Airframe | ThrustScale | DragScale | TWR | Top speed | Terminal descent | Hover stick |
+|---|---|---|---|---|---|---|
+| 5" freestyle (bomb drone) | 1.0 | 1.0 | 4.7:1 | ~36 m/s (128 km/h) | ~18 m/s | ~21% |
+| 65mm 1S whoop (Air65 class) | 0.64 | 7.0 | 3.0:1 | ~9.6 m/s (35 km/h) | ~6.7 m/s | ~33% |
+
+The **drag** multiplier is what a small airframe really needs, and it's much larger
+than intuition suggests: drag/mass scales as area/mass, and a ~20 g ducted whoop
+carries far more drag per gram than a ~700 g 5". It's also what produces the whoop
+*feel* — washes off speed the moment the sticks centre, and floats down instead of
+dropping like a rock. Cutting thrust alone just makes the drone sluggish while
+leaving the same top speed.
+
 ## UI notes (IMGUI)
 
 - Curve previews: rasterize into a cached `Texture2D` and rebuild only when a

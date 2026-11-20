@@ -344,3 +344,35 @@ If you can't or don't want to patch the mod, avoid double quotes in the command 
 - [7debug - Remote Debug Server](7debug%20-%20Remote%20Debug%20Server.md) - HTTP API surface that exposes these commands remotely
 - [Harmony Patching](Harmony%20Patching.md) - how to patch server-side authorizers and client-side UI controllers
 - [Entity Positions](Entity%20Positions.md) - reading player positions, the companion read-side to this write-side doc
+
+---
+
+## Custom NetPackages from a mod
+
+Verified Nov 2026 build (Uncover `src/UncoverNet.cs`; compiles, not yet
+exercised in-game).
+
+- **Auto-registered**: `NetPackageManager` finds every `NetPackage` subclass
+  in all loaded assemblies via `ReflectionHelpers.FindTypesImplementingBase`,
+  keyed by **class `Name`** (no namespace, so pick unique names). No
+  registration call is needed. Mark them `[Preserve]` and give them a
+  parameterless ctor.
+- **Mapping handshake = hard dependency**: the server sends its package-name
+  list (`StartServer` assigns ids), and the client's `IdMappingsReceived` logs
+  `[NET] Unknown package type X, can not proceed connecting to server` for any
+  name it lacks. So a server mod with a NetPackage makes the mod **mandatory on
+  every client**. A client with extra packages joining a server without them is
+  fine.
+- Shape: override `PackageDirection` (`ToServer`/`ToClient`), `read`, `write`
+  (**call `base.write(_writer)` first**, which writes the package id; `read`
+  does not read it back), and `ProcessPackage(World, GameManager)`.
+  `GetLength()` is not required. On the server, `Sender` is the sending
+  `ClientInfo`. Identify the player from it, never from the payload.
+- Send: client→server `SingletonMonoBehaviour<ConnectionManager>.Instance
+  .SendToServer(NetPackageManager.GetPackage<T>().Setup(...))`. Server→client
+  `clientInfo.SendPackage(pkg)`. `ProcessPackage` runs on the main thread.
+- **Compile gotcha (netstandard2.1 target)**: `_writer.Write(int)` etc. on
+  `PooledBinaryWriter` fails with `CS7069: Reference to type 'ReadOnlySpan<>'
+  claims it is defined in 'mscorlib'`, because overload resolution touches its
+  span overloads. Fix: `System.IO.BinaryWriter w = _writer; w.Write(...)`.
+  Reads via `PooledBinaryReader` were fine.

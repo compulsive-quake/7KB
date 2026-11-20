@@ -29,6 +29,23 @@ Blocks using custom models must set:
 <property name="Shape" value="ModelEntity"/>
 ```
 
+### Vanilla models directly from XML (no bundle needed)
+
+The `@:` prefix (vanilla `data.unity3d` lookup, same resolver as `DataLoader`
+below) works in XML model properties too — block `Model`, entity-class `Mesh`,
+and item `Meshfile`/`DropMeshfile`:
+
+```xml
+<property name="Mesh" value="@:Entities/Industrial/laundryCartPrefab.prefab"/>
+<property name="Meshfile" value="@:Other/Items/Tools/hammerPrefab.prefab"/>
+```
+
+To find a vanilla model's path, grep the game's `Data/Config` XMLs for the
+block/item name and copy its `Model`/`Meshfile` value (e.g. `laundryCartEmpty`
+→ `@:Entities/Industrial/laundryCartPrefab.prefab`). Used by MineCarts
+(2026-07) to swap the cart's custom bundle mesh for the vanilla laundry cart
+with a one-line XML change — no Unity rebake, no bundle shipping.
+
 ---
 
 ## Loading Vanilla 7DTD Assets from C#
@@ -532,9 +549,56 @@ A `ModelScale` slider on the entity's tunable API (default 1.0, range 0.02–4.0
 
 ---
 
+## Metallic/roughness JPG gotcha — mirror-smooth metal (dark muddy engine, "wet" paint)
+
+Standard's `_METALLICGLOSSMAP` path reads **metallic from the map's R channel
+and smoothness from its ALPHA channel** (`_SmoothnessTextureChannel: 0`,
+scaled by `_GlossMapScale`, NOT `_Glossiness`). PBR exports (Sketchfab etc.)
+ship metallic and roughness as **separate grayscale JPGs — and JPG has no
+alpha**, so assigning the metallic JPG directly to `_MetallicGlossMap` gives
+smoothness = 1.0 everywhere. Every metal becomes a perfect mirror: brushed
+chrome renders as a dark blob of sharp room reflections (bright silver albedo
+barely contributes at metallic 1 + smoothness 1), painted panels look wet, and
+the roughness maps silently do nothing. In-editor it can look plausible
+because the editor skybox is bright; in-game interiors are dark.
+
+Fix at bake time (Oppressor `SetupOppressorPrefabs.BuildPackedMetallicGloss`,
+July 2026): pack RGB from `m_X_metallic` + alpha = `1 − m_X_roughness` into a
+generated PNG, save it as a real asset (`EncodeToPNG` → `File.WriteAllBytes` →
+`ImportAsset`), import it **linear** (`sRGBTexture = false`,
+`alphaIsTransparency = false`), assign to `_MetallicGlossMap`, and set
+`_GlossMapScale = 1`. Load the source JPGs readable by bypassing the importer
+(`new Texture2D` + `LoadImage(File.ReadAllBytes(...))`) — imported textures
+aren't CPU-readable by default. Bilinear-sample the roughness map if its
+resolution differs from the metallic map.
+
+Related trap: if the setup script early-returns when the `.mat` asset already
+exists ("load or create"), a pipeline fix never reaches committed materials —
+make the bake **reconfigure existing materials in place** (keeps GUIDs, then
+`EditorUtility.SetDirty`).
+
+---
+
+## Custom GameObject tags do NOT survive bundles (T_Block etc.)
+
+Unity serializes a custom tag as an **index into the building project's tag
+table** (`m_Tag = 20000 + index`), and the game resolves that index against
+its **own** table — so a tag like `T_Block` baked into a mod-built prefab
+loads as an unrelated tag in 7DTD. Any tag-dependent behavior (block focus,
+`(E)` prompts, bullet hit resolution) silently breaks while the prefab YAML
+looks perfectly correct. Assign gameplay tags **at runtime, in-process**.
+Full checklist and fix patterns: [[Interactable Blocks - The T_Block Recipe]].
+Verify a built bundle with UnityPy: `GameObject.m_Tag >= 20000` = baked custom
+tag that will not survive. (Verified 2026-08-06, Pocket-Monsters heal
+stations.)
+
+---
+
 ## Emission map gotcha — whole model glows a flat color in-game
 
 If a placed/held custom model glows a uniform bright color (e.g. neon green legs) that you can't reproduce in the Unity editor, suspect the Standard-shader emission slot. A model-setup script that does `mat.SetTexture("_EmissionMap", tex); mat.EnableKeyword("_EMISSION"); mat.SetColor("_EmissionColor", Color.white)` will light the model by that map at full intensity in-game — **even if the committed `.mat` YAML doesn't list `_EMISSION` in `m_ValidKeywords`**, because the bundle is rebuilt from the script, not the YAML. Placeholder emissive textures are frequently a solid color block (an artist's mask UV fill), so the whole model takes that color. Fix: stop applying the emission map and explicitly neutralize it — `DisableKeyword("_EMISSION")`, `SetColor("_EmissionColor", Color.black)`, `globalIlluminationFlags = EmissiveIsBlack`. Re-enable only with a proper mostly-black emissive map that lights just the intended detail. Note the in-editor preview can look fine while the in-game shader still applies emission, so verify in-game.
+
+Second incident (Pocket-Monsters Z-A booth, Aug 2026): the inverse presentation — a **mostly-black** emission mask + gray `_EmissionColor` looked correctly dark in the editor (map bound, mask suppressed the glow), but in-game the trim/line/shelf pieces rendered **solid white**, i.e. the flat `_EmissionColor` applied as if the map never bound. So the emission slot is unreliable in both directions: whether the map is solid-bright or mostly-black, in-game rendering can diverge from the editor once `_EMISSION` is enabled. Same fix — keep emission off for bundle props unless a runtime script drives it.
 
 ---
 
@@ -707,6 +771,15 @@ Rips from **Wraith** (`# Generated by Wraith` header) carry several gotchas:
   backward/sideways). Unlike FBX/glTF, OBJ imports use the Standard shader already,
   so no magenta-rebake is needed — but rebuilding clean Standard `.mat` assets is
   still required so they pack into the bundle as dependencies.
+- **Unity's OBJ importer ALWAYS mirrors X (RH→LH).** Any sidecar coordinate data
+  authored in the OBJ's own space (locator/slot JSON, attachment points) must be
+  negated on X **unconditionally** when applied to the imported mesh. Do not try
+  to *detect* the mirror from imported mesh bounds — a mesh that's symmetric in X
+  (or centered near x=0) defeats any sign-of-center heuristic. Real failure
+  (Pocket Monsters Z-A heal booth, 2026-08): the booth mesh centered at x≈0.001,
+  the heuristic skipped the flip, and the six ball-bed locators landed mirrored
+  vs. the beds — which read as "balls shifted one slot over" because the slot
+  row sat almost exactly half a slot off center (mirror ≈ slot k → 1−k).
 
 The `.rar` a rip ships in (Wraith bundles `.obj` + `.mtl` + `.ma`/`.smd`/`.mesh.ascii`
 + `.tga` textures); extract with `7z x`, copy just the `_LOD0.obj` and the PNG
