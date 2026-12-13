@@ -63,6 +63,26 @@ env vars set. On this machine the game is at
 `D:\SteamLibrary\steamapps\common\7 Days To Die` (NOT the `C:\Program Files
 (x86)` default the scripts fall back to).
 
+**Check where the game really loads a mod from (2026-12-10):** 7DTD loads
+`%APPDATA%\7DaysToDie\Mods` FIRST, then `<game>\Mods`; a second folder with
+the same mod name is skipped (`WRN [MODS] Mod with same name (X) already
+loaded, ignoring`). The client seen running was
+`C:\Program Files (x86)\Steam\steamapps\common\7 Days To Die`, but
+Uncover was loaded from `C:\Users\Richard\AppData\Roaming\7DaysToDie\Mods\Uncover`,
+so deploying into `<game>\Mods` did nothing. Before deploying by hand, grep
+Player.log for `Loaded assembly <Mod> (in ...)` and target that folder.
+`deploy.ps1` appends `\Mods` to `GameDir`, but its `build.ps1` step also uses
+`GameDir` to find `7DaysToDie_Data\Managed\Assembly-CSharp.dll`, so pointing
+`GameDir` at AppData fails the build. By hand: run `build.ps1` (Steam path
+default), then robocopy the mod root to `%APPDATA%\7DaysToDie\Mods\<Mod>` with
+deploy.ps1's `/MIR /XD .git .claude ... src dist /XF .modforge-deploy` args.
+Resolution (2026-12-10): the user removed Uncover from AppData and loads it
+from `C:\Program Files (x86)\Steam\steamapps\common\7 Days To Die\Mods` from
+now on (plain `deploy.ps1` with the Steam `GameDir`). Other mods (e.g.
+AutoUpgrayedd) may still live in AppData — the same-name rule applies to them.
+Also: the installed build may be newer than the local branch (another session
+pushed to `origin/main`); compare `ModInfo.xml` versions and `git fetch` first.
+
 ## Open modman issues spotted (2026-07)
 
 - The source watcher did not bump `restart` for `.cs` edits during a live
