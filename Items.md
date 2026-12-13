@@ -242,6 +242,18 @@ Separately, a skinned mesh may still render **magenta** in the off-screen/export
 
 ---
 
+## Progress Bar / Dynamic Label on an Inventory Slot (Uncover, 2026-12)
+
+- The slot's durability bar (`XUi_InGame/templates.xml`) binds `{hasdurability}`,
+  `{durabilityfill}` and `{durabilitycolor}`. To show custom progress, Harmony-postfix
+  `XUiC_ItemStack.ShowDurability` (getter), `bindingDurabilityFill` and
+  `bindingDurabilityColor` for your item. Bindings only refresh when the stack
+  `IsDirty`, so also postfix `XUiC_ItemStack.Update` to set `IsDirty` every ~30
+  frames for that item. Example: `Uncover/src/UncoverKitInventoryUse.cs`.
+- Context-menu entries (`BaseItemActionEntry`) take their label at construction
+  (`Localization.Get(key)`); to change it while the menu is open, set `ActionName`
+  and `ParentItem.IsDirty = true`.
+
 ## Localization
 
 Each item needs at least a name entry and optionally a description entry in `Config/Localization.txt`:

@@ -163,7 +163,9 @@ border, and shows outlined coords above it. Reusable facts:
   max(|off.x|,|off.y|))`. Same transform places the cardinal letters (unit world
   dirs N=(0,1) E=(1,0) …) and, importantly, they rotate correctly with the map
   when heading-up is on.
-- **"Move" vs "duplicate"**: to move the icons off the compass, Harmony-prefix
+- **"Move" vs "duplicate"** (Uncover dropped this in 0.5.1 — the compass keeps
+  its icons; they only vanish with the whole compass, since vanilla `Update`
+  plots markers only while `XUiC_CompassWindow.ShowCompass` is true): to move the icons off the compass, Harmony-prefix
   `XUiC_CompassWindow.updateNavObjects` **and** `updateMarkers` returning
   `false` (both are publicized, patch by name). Skipping both leaves
   `waypointSpriteIndex` at 0, so the compass's own tail loop clears every marker
@@ -220,6 +222,42 @@ button injected into the map header (`XUiC_MinimapSettingsButton` +
   `cbxStaticMapType` at **690**-ish default (210 wide, only visible in static-map mode).
   Uncover packs three icons left of switchStaticMap: gear **600**, eye **652**, and
   moves the combobox to **360** (spans 360..570) so it clears both.
+
+## POI list and map labels (Uncover, 2026-12)
+
+`Uncover/src/MapPoiList.cs` + `Config/XUi_InGame/{windows,xui}.xml`. Compiles;
+**not yet verified in-game** (layout, dedicated-server clients).
+
+- **Vanilla already ships a searchable POI list**: `controller="PoiList"`
+  (`XUiC_PoiList : XUiC_List<PoiListEntry>`, used by the debug `poiTeleportMenu`
+  window). Needs a child grid named `list` whose entries use
+  `controller="XUiC_PoiList+EntryController"` (bindings `{name}`,
+  `{localizedname}`, `{coords}`), plus optional `searchInput` textfield and
+  `pager`. To add a binding (e.g. tier), subclass `XUiC_PoiList.EntryController`
+  with a `[XuiXmlBinding("tier")]` method and point the entry's `controller=` at
+  it: `BindingMethodCache` copies base-class bindings, and the list binds any
+  `XUiC_ListEntry` subclass. Tier = `prefabInstance.prefab.DifficultyTier`
+  (byte, 0 = unrated); vanilla localization key `xuiTier` = "Tier".
+  Search matches prefab name, localized name and biome. It lists
+  `DynamicPrefabDecorator.GetWorldPrefabs` and by default hides prefabs with
+  bounding-box volume < 100 (`FilterSmallPois`). Subscribe to
+  `ListEntryClicked` (fires on every click; `SelectionChanged` doesn't re-fire
+  for the already-selected entry). `AllEntries()` exposes the live entry list.
+- **Moving map side windows**: `<set xpath=".../window[@name='mapTracking']/@panel">Right</set>`
+  (same for `mapInvites`). A new side window needs both a `<window panel="Left">`
+  appended to `/windows` and a `<window name=.../>` appended to
+  `/xui/window_group[@name='map']` (mod file `Config/XUi_InGame/xui.xml`).
+- **Centering the map from another window**:
+  `((XUiC_MapArea)xui.GetWindow("mapArea").Controller).PositionMapAt(worldPos)`
+  (what the waypoint list's Show on Map does). It snaps to the chunk grid, so
+  the target can be up to 16 blocks off-center. Set `targetZoomScale` to zoom.
+- **Text labels on the map**: postfix `XUiC_MapArea.updateMapObjects` (runs each
+  frame while open), `transformSpritesParent.gameObject.AddChild(prefabMapSprite)`,
+  deactivate the `Sprite` child, activate the `Name` child (`UILabel`), set the
+  parent's `localPosition = worldPosToScreenPos(worldPos)`. The clipping panel
+  clips them. Pool the objects; they are destroyed with the UI, so drop the pool
+  when `pool[0] == null`. Gate on on-screen size
+  (`size * (712/336) / zoomScale >= ~48px`) rather than a fixed zoom threshold.
 
 ## Related facts
 
